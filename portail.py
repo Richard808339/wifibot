@@ -129,6 +129,17 @@ def jeton_valide(valeur: str) -> bool:
     return hmac.compare_digest(signature, signer(f"{chat}.{expiration}"))
 
 
+def jeton_admin_valide(valeur: str) -> bool:
+    """Jeton de session ADMIN : signature valide ET sujet « admin ».
+
+    Un jeton client (« client:WIFI_X ») est signe par la meme cle : sans ce controle il
+    ouvrirait le tableau de bord et /comptes. La signature prouve l'origine, pas le role.
+    """
+    if not jeton_valide(valeur):
+        return False
+    return valeur.rsplit(".", 2)[0] == "admin"
+
+
 # ------------------------------------------------------------ ip reelle ---
 def _boucle_locale(ip: str) -> bool:
     """Vrai pour 127.0.0.0/8 et ::1 : la seule source d'ou vient un tunnel local."""
@@ -2402,7 +2413,7 @@ class Portail(BaseHTTPRequestHandler):
             return False
         if "sess" not in biscuits:
             return False
-        return jeton_valide(biscuits["sess"].value)
+        return jeton_admin_valide(biscuits["sess"].value)
 
     def log_message(self, fmt: str, *args) -> None:   # journal maison, sans bruit
         if log:
@@ -3154,6 +3165,9 @@ class Portail(BaseHTTPRequestHandler):
     def _api(self, chemin: str) -> None:
         jeton_api = self.headers.get("X-Api-Token", "")
         autorise = bool(API_TOKEN) and hmac.compare_digest(jeton_api, API_TOKEN)
+        if not autorise and jeton_api:
+            # jeton nomme en base : expiration et revocation gerees par core.jetons_api
+            autorise = core.verifier_jeton_api(DB_CLIENT, jeton_api) is not None
         if not autorise and not self._session():
             if log:
                 log.warning("API refusee (non authentifiee) depuis %s : %s", self._ip(), chemin)

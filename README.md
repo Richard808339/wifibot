@@ -1191,6 +1191,50 @@ compte du service » soit vraie, l'héritage doit être coupé :
 Les SID évitent les problèmes de nom de groupe localisé. Vérifier ensuite `icacls .env` : aucun
 `(I)` ne doit apparaître, et le service doit toujours lire le fichier.
 
+## Jetons d'API nommés (#15)
+
+`PORTAL_API_TOKEN` reste un jeton unique dans le `.env`. Pour un jeton par usage, avec échéance
+et révocation, il y a la table `jetons_api` (empreinte PBKDF2 stockée, jamais le jeton) :
+
+    python jetons_api.py lister
+    python jetons_api.py creer <nom> [jours]      # le jeton s'affiche UNE fois
+    python jetons_api.py revoquer <nom>
+
+Le portail accepte indifféremment le jeton du `.env` ou un jeton nommé non expiré
+(`core.verifier_jeton_api`). Un jeton expiré ou révoqué renvoie 401 sans redémarrage.
+La portée reste en lecture seule : aucune route d'API n'écrit.
+
+## Scellement des journaux (#32)
+
+Un journal local reste modifiable par un compte qui a accès au dossier. On ne peut pas
+l'empêcher sans destination externe, mais on peut le **détecter** :
+
+    python scellement.py sceller     # empreintes + HMAC de logs/*.log -> monitor.db
+    python scellement.py verifier    # code 0 intact, 1 modification detectee
+
+Le scellement vit dans `monitor.db` (autre fichier, autre base) : retoucher un journal après
+coup rend la signature différente et nomme le fichier touché, ajouté ou disparu. Une tâche
+quotidienne `scellement` peut être créée avec `schtasks`. La **copie hors du poste** reste à
+faire : elle demande une destination (VPS ou tunnel), donc ce point n'est que partiellement
+couvert et le README ne prétend pas le contraire.
+
+## Rôles : deux identités, pas plus (#14)
+
+Il n'y a que deux sujets signés : `admin` (session web du patron) et `client:<WIFI>` (plateforme
+d'un client). `jeton_admin_valide()` exige **à la fois** une signature valide et le sujet
+`admin` : un jeton client — pourtant signé par la même clé — n'ouvre ni le tableau de bord, ni
+`/comptes`, ni `/api`. C'est ce contrôle qui manquait avant le test : la signature prouve
+l'origine d'un jeton, jamais son rôle.
+
+## Convention de commit (plusieurs agents sur le même dossier)
+
+    git add <fichiers precis>          # jamais git add -A : un autre agent peut ecrire en meme temps
+    git status --short                 # verifier ce qui part
+    git commit -m "..."                # le hook .githooks/pre-commit refuse .env, *.db, *.bak, *.lock, logs/
+
+Le garde-fou est actif via `git config core.hooksPath .githooks` et liste les fichiers du commit
+avant de le laisser passer. Il refuse aussi `.pem` et `.key`. Un fichier `.example` reste autorisé.
+
 ## Grille tarifaire
 
     500 F  → 1 Jour

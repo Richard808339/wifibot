@@ -229,6 +229,10 @@ def init_db(db_path: Path | str) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS comptes_client (
             nom_wifi TEXT PRIMARY KEY, empreinte TEXT, mdp_chiffre TEXT,
             maj_le TEXT, par TEXT DEFAULT '')""")
+        # jetons d'API nommes : empreinte PBKDF2, echeance, revocation par suppression
+        conn.execute("""CREATE TABLE IF NOT EXISTS jetons_api (
+            nom TEXT PRIMARY KEY, empreinte TEXT, expire_ts INTEGER DEFAULT 0,
+            cree_le TEXT, par TEXT DEFAULT '')""")
         conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, vendeur TEXT, code TEXT, ip TEXT,
             debut_ts INTEGER, debut_txt TEXT, fin_ts INTEGER, fin_txt TEXT)""")
@@ -2731,6 +2735,81 @@ def etat_cia(db_client, db_monitor, agents: list[dict] | None = None,
     etats = {p["etat"] for p in piliers}
     global_etat = "ATTENTION" if etats & {"ATTENTION", "INCONNU"} else "OK"
     return {"global": global_etat, "piliers": piliers, "horodatage": _now()}
+
+
+# ----------------------------------------------------------------- jetons API ---
+# Un jeton par usage, avec expiration et revocation. L'empreinte est stockee (PBKDF2),
+# jamais le jeton : on ne peut donc l'afficher qu'une fois, a sa creation.
+def creer_jeton_api(db_path, nom: str, jours: int = 30,
+                    par: str = "") -> tuple[bool, str, str]:
+    import auth
+    nom = normaliser(nom, 24)
+    if not nom:
+        return False, "Le nom du jeton est obligatoire.", ""
+    try:
+        jours = max(1, int(jours))
+    except (TypeError, ValueError):
+        return False, "Duree invalide (en jours).", ""
+    jeton = secrets.token_urlsafe(24)
+    expire = int(time.time()) + jours * 86400
+    conn = connect(db_path)
+    try:
+        with conn:
+            conn.execute("INSERT INTO jetons_api (nom, empreinte, expire_ts, cree_le, par) "
+                         "VALUES (?, ?, ?, ?, ?) ON CONFLICT(nom) DO UPDATE SET "
+                         "empreinte = excluded.empreinte, expire_ts = excluded.expire_ts, "
+                         "cree_le = excluded.cree_le, par = excluded.par",
+                         (nom, auth.hacher(jeton), expire, _now(), (par or "")[:40]))
+    finally:
+        conn.close()
+    return True, f"Jeton « {nom} » cree, valable {jours} jour(s).", jeton
+
+
+def verifier_jeton_api(db_path, jeton: str) -> dict | None:
+    """Rend {nom, expire_ts} si le jeton est valide et non expire, sinon None."""
+    import auth
+    if not jeton:
+        return None
+    conn = connect(db_path)
+    try:
+        lignes = [dict(l) for l in conn.execute(
+            "SELECT nom, empreinte, expire_ts FROM jetons_api")]
+    finally:
+        conn.close()
+    maintenant = int(time.time())
+    for ligne in lignes:
+        if int(ligne["expire_ts"] or 0) <= maintenant:
+            continue
+        if auth.verifier(jeton, ligne["empreinte"]):
+            return {"nom": ligne["nom"], "expire_ts": int(ligne["expire_ts"])}
+    return None
+
+
+def jetons_api(db_path) -> list[dict]:
+    """Liste des jetons (jamais leur valeur) avec leur echeance et leur etat."""
+    maintenant = int(time.time())
+    conn = connect(db_path)
+    try:
+        lignes = [dict(l) for l in conn.execute(
+            "SELECT nom, expire_ts, cree_le, par FROM jetons_api ORDER BY nom")]
+    finally:
+        conn.close()
+    for ligne in lignes:
+        ligne["expire_le"] = (time.strftime("%d/%m/%Y %H:%M",
+                                            time.localtime(int(ligne["expire_ts"] or 0)))
+                              if ligne["expire_ts"] else "—")
+        ligne["actif"] = int(ligne["expire_ts"] or 0) > maintenant
+    return lignes
+
+
+def revoquer_jeton_api(db_path, nom: str) -> bool:
+    conn = connect(db_path)
+    try:
+        with conn:
+            cur = conn.execute("DELETE FROM jetons_api WHERE nom = ?", (normaliser(nom, 24),))
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 def coupures_tarifs(db_path) -> list[dict]:

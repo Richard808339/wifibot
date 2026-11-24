@@ -1,0 +1,14 @@
+#!/bin/sh
+# Garde-fou avant commit : refuse les secrets, les bases et les journaux,
+# et affiche ce qui part pour qu'on le relise (plusieurs agents sur ce dossier).
+interdit=$(git diff --cached --name-only | grep -Ev '\.example$' \
+    | grep -Ei '\.env$|\.db$|\.db-journal$|\.bak$|\.lock$|^logs/|\.pem$|\.key$')
+if [ -n "$interdit" ]; then
+    echo "COMMIT REFUSE : fichier sensible dans l'index :"
+    echo "$interdit" | sed 's/^/  - /'
+    echo "Retire-les avec : git restore --staged <fichier>"
+    exit 1
+fi
+echo "Fichiers dans ce commit :"
+git diff --cached --name-only | sed 's/^/  - /'
+exit 0
