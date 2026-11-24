@@ -26,6 +26,7 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import audit_client
 import auth
 import core
 import evts
@@ -1683,6 +1684,59 @@ la base client et les battements. Ce qui n'est pas mesurable est affiché INCONN
     return _page("Contrôle CIA", corps)
 
 
+def audit_pages_client(db_path) -> dict:
+    """Rend les pages client depuis CE module et les relit (lecture seule, rien n'est ecrit)."""
+    import sys
+    return audit_client.auditer_pages(sys.modules[__name__], db_path)
+
+
+def page_audit(rapport: dict, isolation: list[dict],
+               acces: list[dict] | None = None) -> bytes:
+    """Administrateur : rapport de non-fuite côté client (lecture seule).
+
+    Le rapport rejoue sur les vraies pages client les contrôles des tests : marqueurs
+    internes (V/A/M, agents, liens d'administration) et données d'un autre client.
+    `acces=None` = sonde d'accès impossible : le rapport l'affiche, il ne prétend pas
+    être propre. Aucun correctif n'est appliqué ici.
+    """
+    chiffres = audit_client.resume(rapport, isolation, acces)
+    etats = {"ok": ("on", "tout est propre"),
+             "anomalie": ("off", "à vérifier"),
+             "partiel": ("off", "accès non vérifié")}
+    classe, libelle = etats[chiffres["statut"]]
+    lignes = ""
+    for client in rapport.get("clients", []):
+        propre = client["statut"] == "ok"
+        detail = ("—" if propre else html.escape(
+            " · ".join(f"{a['page']} : {a['detail']}" for a in client["anomalies"])))
+        lignes += (f"<tr><td><code>{html.escape(client['nom_wifi'])}</code></td>"
+                   f"<td>{client['pages']} page(s)</td>"
+                   f"<td class='{'on' if propre else 'off'}'>"
+                   f"{'✅ aucun signe interne' if propre else '⚠️ ' + str(len(client['anomalies'])) + ' anomalie(s)'}</td>"
+                   f"<td>{detail}</td></tr>")
+    toutes = list(isolation or []) + list(acces or [])
+    anomalies_html = ""
+    if toutes:
+        anomalies_html = ("<h2>Anomalies détectées</h2><table><tr><th>Type</th><th>Détail</th></tr>"
+                          + "".join(f"<tr><td class='off'>{html.escape(a['type'])}</td>"
+                                    f"<td>{html.escape(a['detail'])}</td></tr>" for a in toutes)
+                          + "</table>")
+    corps = f"""<p class="barre">
+<a class="bouton" href="/dashboard">⬅️ Tableau de bord</a>
+<a class="bouton" href="/conformite">✅ Conformité</a></p>
+<h2>Non-fuite côté client</h2>
+<p class="maj">{chiffres['clients']} client(s) · {chiffres['pages']} page(s) rendues ·
+{chiffres['anomalies']} anomalie(s) · <b class="{classe}">{libelle}</b></p>
+<p style="color:#94a3b8;font-size:13px">Chaque page client est rendue en mémoire et relue :
+aucun tableau V/A/M, aucun agent interne, aucun lien vers l'administration, aucune donnée d'un
+autre client. Audit en <b>lecture seule</b> : rien n'est corrigé automatiquement.
+{"<br><b>Accès :</b> la sonde n'a pas pu joindre le portail — les pages client ne sont donc " + "pas confirmées comme protégées." if acces is None else ""}</p>
+<div class="tableau"><table><tr><th>Client</th><th>Portée</th><th>Résultat</th><th>Détail</th></tr>
+{(lignes or '<tr><td colspan="4">Aucun service déclaré.</td></tr>')}</table></div>
+{anomalies_html}"""
+    return _page("Audit côté client", corps)
+
+
 def page_zones(zone: str = "", resultats: list[dict] | None = None,
                etat_service: dict | None = None) -> bytes:
     """Recherche par zone : la zone, puis la liste numerotee de ses clients.
@@ -1996,6 +2050,7 @@ def page_bord(fiches: list[dict], etat_bots: list[dict], alertes: list[str],
 <a class="bouton" href="/comptes">🔑 Mots de passe clients</a>
 <a class="bouton" href="/comptes/routeurs">📡 Routeurs des clients</a>
 <a class="bouton" href="/conformite">✅ Conformité des clients</a>
+<a class="bouton" href="/audit">🔍 Audit côté client</a>
 <a class="bouton" href="/cia">🛡 Contrôle CIA</a>
 <a class="bouton" href="/securite">🔒 Sécurité — référentiel des 34 risques</a>
 <a class="bouton" href="/agent">🤖 Fiche agent</a></p>
@@ -2608,6 +2663,20 @@ class Portail(BaseHTTPRequestHandler):
             if not self._session():
                 return self._rediriger("/")
             return self._envoyer(200, page_conformite(core.tableau_conformite(DB_CLIENT)))
+
+        if chemin == "/audit":
+            # rapport de non-fuite côté client : lecture seule, session admin obligatoire
+            if not self._session():
+                return self._rediriger("/")
+            rapport = audit_pages_client(DB_CLIENT)
+            isolation = audit_client.auditer_isolation(DB_CLIENT)
+            acces = audit_client.auditer_acces(core.services(DB_CLIENT),
+                                               self.server.server_address[1])
+            if log:
+                log.info("audit côté client : %s anomalie(s), accès %s",
+                         len(audit_client.resume(rapport, isolation, acces)["detail"]),
+                         "non vérifié" if acces is None else "vérifié")
+            return self._envoyer(200, page_audit(rapport, isolation, acces))
 
         if chemin == "/comptes":
             if not self._session():

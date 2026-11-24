@@ -138,10 +138,12 @@ def main() -> None:
     verifie("IP bloquee sur tout le site", r.status_code == 429, str(r.status_code))
 
     print("== journal ==")
-    journal = (RACINE / "logs" / "portail.log").read_text(encoding="utf-8")
-    verifie("tentatives journalisees", "echec de connexion" in journal, journal[-200:])
-    verifie("connexion reussie journalisee", "connexion admin acceptee" in journal)
-    verifie("API non authentifiee journalisee", "API refusee" in journal)
+    # le journal du test, pas celui de la production : logs/portail.log appartient au
+    # service qui tourne, et il est archive a chaque demarrage depuis la rotation.
+    journal_txt = (Path(os.environ["WIFIBOT_LOG_DIR"]) / "portail.log").read_text(encoding="utf-8")
+    verifie("tentatives journalisees", "echec de connexion" in journal_txt, journal_txt[-200:])
+    verifie("connexion reussie journalisee", "connexion admin acceptee" in journal_txt)
+    verifie("API non authentifiee journalisee", "API refusee" in journal_txt)
 
     print("== fenetres financieres et formulaire vendeur ==")
     portail.LIMITEUR = portail.Limiteur()          # le blocage 5 essais ne doit pas bloquer ici

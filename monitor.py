@@ -13,12 +13,14 @@ Lancement :  .venv\\Scripts\\python.exe monitor.py
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import config
+import journal
 
 DB = config.DB_MONITOR
 
@@ -533,9 +535,11 @@ td,th{{border:1px solid #ccc;padding:.4rem .8rem}}</style>
 
 
 def main() -> None:
+    journal.configurer("monitor")      # sans cela, une panne du service ne laisse aucune trace
     init_db()
     serveur = ThreadingHTTPServer((config.BIND, config.PORT), Handler)
-    print(f"Service de surveillance en écoute sur http://{config.BIND}:{config.PORT}/", flush=True)
+    logging.getLogger("wifi.monitor").info(
+        "service de surveillance en écoute sur http://%s:%s/", config.BIND, config.PORT)
     serveur.serve_forever()
 
 

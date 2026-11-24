@@ -71,3 +71,6 @@ OFFLINE_AFTER_SECONDS = int(os.environ.get("WIFIBOT_OFFLINE_AFTER", "180"))
 # Au demarrage du service, les battements en base viennent de la session precedente :
 # pendant ce delai on ne les compte pas comme des pannes (voir monitor.DEMARRE_A).
 GRACE_DEMARRAGE = int(os.environ.get("WIFIBOT_GRACE_DEMARRAGE", "300"))
+# Purge des journaux archives : au demarrage, ceux qui datent de plus de N jours sont
+# supprimes. Le journal actif n'est jamais touche, et 0 = garder sans purger.
+JOURNAL_JOURS = int(os.environ.get("WIFIBOT_JOURNAL_JOURS", "7"))

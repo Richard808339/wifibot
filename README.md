@@ -282,6 +282,29 @@ ville/zone, accès à sa plateforme (mot de passe défini).
   réécrit, aucun mot de passe n'est créé par la synchronisation : ces décisions restent humaines,
   et le client concerné apparaît « en retard » avec son motif.
 
+## Audit de non-fuite côté client (`/audit`)
+
+Rapport **en lecture seule** qui rejoue, sur les vraies pages client, les contrôles des tests :
+`audit_client.py` rend en mémoire les quatre pages d'un client (lien `/s/<code>`, annuaire des
+vendeurs, `/mon-espace`, `/mes-tickets`) et y cherche :
+
+- des **marqueurs internes** : `V/A/M`, totaux d'administration (`Total manquant`, `Total vendu (`),
+  noms d'agents (`Orchestrateur`, `agent_id`), liens vers `/dashboard`, `/comptes`, `/conformite`,
+  `/service/`, `/audit` ;
+- les **données d'un autre client** : son nom Wi-Fi, le code de service d'un autre ;
+- l'**accès non protégé** : sans session client, `/s/<code>`, `/s/<code>/vendeurs` et `/mes-tickets`
+  doivent répondre 302 — un 200 est signalé (`acces_non_protege`) ;
+- les **invariants de données** : vendeur rattaché à un Wi-Fi inconnu, ticket d'un client inconnu,
+  compte de plateforme sans client, code de service partagé entre deux clients.
+
+Page `GET /audit` (session admin, bouton « 🔍 Audit côté client » sur le tableau de bord) :
+compteurs `clients · pages rendues · anomalies`, une ligne par client, puis la liste des anomalies.
+Si la sonde d'accès n'arrive pas à joindre le portail, le statut affiché devient
+« accès non vérifié » (`partiel`) : le rapport ne prétend jamais être propre sans avoir vérifié.
+
+Le module **ne corrige rien** : c'est un constat. Un test le prouve en comparant l'empreinte du
+fichier de base et le nombre de lignes de chaque table avant/après (`tests/test_audit_client.py`).
+
 ## Accès administrateur (mot de passe)
 
 Un seul rôle peut modifier ou supprimer : **l'administrateur**. Tout le reste est en lecture
@@ -752,7 +775,12 @@ Sécurité :
                    (ferme l'énumération des liens, impossible depuis un simple navigateur)
     identifiants   mot de passe vendeur chiffré (clé PORTAL_SECRET), jamais en clair
     en-têtes       nosniff, X-Frame-Options DENY, Referrer-Policy, Cache-Control no-store
-    journal        logs/portail.log : chaque accès, chaque échec, chaque refus d'API
+    journal        logs/portail.log : chaque accès, chaque échec, chaque refus d'API.
+                   Au démarrage : rotation (l'ancien journal est renommé
+                   `<nom>.<AAAAMMJJ-HHMMSS>.log`, jamais supprimé) puis purge des archives
+                   de plus de 7 jours (`WIFIBOT_JOURNAL_JOURS`, 0 = tout garder).
+                   La date retenue est celle du NOM de l'archive, jamais le `mtime` ni le
+                   journal actif : un journal du 19/11 archivé aujourd'hui reste « récent ».
     API            /api/etat et /api/vendeurs : session OU en-tête X-Api-Token
 
 Accès distant : ne jamais exposer 8100 en clair. Caddy (deploy/Caddyfile) ou
@@ -1133,6 +1161,35 @@ Règles à ne pas casser : aucune valeur n'est inventée. Un service muet donne 
 `OK`. Une brique `inactif` dont le détail contient « verrouill » est comptée **à part** : c'est le
 verrou du routeur, pas une panne. Les refus d'accès mettent la confidentialité en `ATTENTION` —
 c'est voulu, un refus est un signal, pas un score à cacher.
+
+## Durcissement : jetons, dépendances, ACL
+
+Trois gestes qui se vérifient par commande, plus un test (`tests/test_durcissement.py`) :
+
+    requirements.txt      versions épinglées (python-telegram-bot, httpx)
+    requirements.lock     inventaire exact de ce qui tourne (uv pip freeze)
+    sbom.json             liste des paquets installés + version (inventaire, pas un SBOM signé)
+    .env                  ACL sans héritage : Système, Administrateurs, le compte du service
+
+**Rotation du jeton d'API** (`PORTAL_API_TOKEN`) — il n'a ni scope ni expiration, donc il se
+renouvelle à la main :
+
+    1. generer   : python -c "import secrets;print(secrets.token_hex(32))"
+    2. ecrire la nouvelle valeur dans .env (PORTAL_API_TOKEN=...)
+    3. relancer le portail (le jeton est lu au demarrage, pas a chaud)
+    4. mettre a jour le client qui appelle /api/etat (en-tete X-Api-Token)
+    5. verifier : sans jeton -> 401 ; avec l'ancien -> 401 ; avec le nouveau -> 200
+
+Sans `PORTAL_API_TOKEN`, `/api/*` refuse tout le monde sauf une session admin ouverte : c'est
+volontaire (fail closed). Le jeton se compare à temps constant (`hmac.compare_digest`).
+
+**ACL du `.env`** — pour que la phrase « lisible seulement par Système, Administrateurs et le
+compte du service » soit vraie, l'héritage doit être coupé :
+
+    icacls .env /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "<SID du compte>:(F)"
+
+Les SID évitent les problèmes de nom de groupe localisé. Vérifier ensuite `icacls .env` : aucun
+`(I)` ne doit apparaître, et le service doit toujours lire le fichier.
 
 ## Grille tarifaire
 
