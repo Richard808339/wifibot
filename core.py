@@ -102,6 +102,13 @@ def normaliser_telephone(texte: str) -> str:
     return re.sub(r"\s+", " ", propre).strip()[:20]
 
 
+def normaliser_hote(texte: str) -> str:
+    """Hote de routeur : IP ou nom DNS, minuscules, sans espace ni accent (192.168.88.1)."""
+    import re
+    propre = re.sub(r"[^A-Za-z0-9.\-:]+", "", (texte or "").strip())
+    return propre[:60].lower()
+
+
 def _now() -> str:
     return datetime.now().strftime("%d/%m/%Y a %H:%M")
 
@@ -188,6 +195,13 @@ def init_db(db_path: Path | str) -> None:
         # rend le numero explicite sans reecrire les fiches existantes.
         if "telephone" not in colonnes:
             conn.execute("ALTER TABLE clients_wifi ADD COLUMN telephone TEXT DEFAULT ''")
+        # routeur MikroTik DU CLIENT : hote, compte et mot de passe (chiffre). Un client
+        # peut avoir son propre routeur ; sans ces colonnes, tout passait par MIKROTIK_HOST.
+        for manquante, definition in (("mikrotik_hote", "TEXT DEFAULT ''"),
+                                      ("mikrotik_utilisateur", "TEXT DEFAULT ''"),
+                                      ("mikrotik_mdp", "TEXT DEFAULT ''")):
+            if manquante not in colonnes:
+                conn.execute(f"ALTER TABLE clients_wifi ADD COLUMN {manquante} {definition}")
         # pays du client : ajout apres coup, pour regrouper les clients par pays puis par ville.
         # La valeur par defaut est la Cote d'Ivoire, seul pays ou la plateforme est utilisee
         # aujourd'hui ; une fiche existante la recoit sans reecriture.
@@ -905,6 +919,181 @@ def derniers_tickets(db_path, vendeur: str, limite: int = 8) -> list[dict]:
             d["heure"] = d.get("cree_le") or "—"
         resultat.append(d)
     return resultat
+
+
+def tickets_du_client(db_path, nom_wifi: str, limite: int = 300) -> list[dict]:
+    """Les tickets d'UN client : son Wi-Fi, et les anciennes lignes de ses vendeurs.
+
+    Une ligne ancienne peut ne pas porter `client_wifi` : on rattache alors par le
+    vendeur, a condition qu'il appartienne a ce Wi-Fi. Aucun ticket d'un autre client
+    ne peut donc apparaitre. Tri : le plus recent d'abord.
+    """
+    nom = normaliser(nom_wifi, 24)
+    if not nom:
+        return []
+    conn = connect(db_path)
+    try:
+        vendeurs = [r["nom"] for r in conn.execute(
+            "SELECT nom FROM vendeurs WHERE wifi = ?", (nom,))]
+        requete = ("SELECT code, coupure, duree, vendeur, COALESCE(client_wifi, '') AS client_wifi, "
+                   "COALESCE(statut, 'vendu') AS statut, cree_le, COALESCE(utilise_le, '') AS utilise_le, "
+                   "ts FROM tickets WHERE client_wifi = ?")
+        valeurs: list = [nom]
+        if vendeurs:
+            requete += " OR (COALESCE(client_wifi, '') = '' AND vendeur IN (" \
+                       + ",".join("?" * len(vendeurs)) + "))"
+            valeurs += vendeurs
+        requete += " ORDER BY COALESCE(ts, 0) DESC, id DESC LIMIT ?"
+        valeurs.append(int(limite))
+        lignes = [dict(l) for l in conn.execute(requete, tuple(valeurs))]
+    finally:
+        conn.close()
+    for ligne in lignes:
+        ligne["emis"] = (datetime.fromtimestamp(ligne["ts"]).strftime("%d/%m/%Y %H:%M")
+                         if ligne.get("ts") else (ligne.get("cree_le") or "—"))
+    return lignes
+
+
+def compte_tickets_client(db_path, nom_wifi: str) -> dict:
+    """Combien de tickets du client par etat (disponible / utilise / expire / vendu)."""
+    comptes = {statut: 0 for statut in STATUTS_CODE}
+    for ligne in tickets_du_client(db_path, nom_wifi, limite=100000):
+        comptes[ligne["statut"]] = comptes.get(ligne["statut"], 0) + 1
+    comptes["total"] = sum(comptes.values())
+    return comptes
+
+
+# ------------------------------------------- contrat client (modele « Etos ») ---
+# Un SEUL contrat, defini ici : il n'y a pas de fichier maitre a maintenir a cote du
+# code, donc rien a resynchroniser a la main. Modifier ce bloc change la version.
+CONTRAT_CLIENT = {
+    "version": "v1",
+    "champs_obligatoires": ("civilite", "nom_client", "ville"),
+    "civilites": CIVILITES_CLIENT,
+    "acces_plateforme": True,
+}
+
+
+def empreinte_contrat(modele: dict | None = None) -> str:
+    """Empreinte courte du contrat : identique tant que les regles ne changent pas."""
+    import hashlib
+    import json as _json
+    matiere = _json.dumps(modele if modele is not None else CONTRAT_CLIENT,
+                          sort_keys=True, ensure_ascii=False, default=list)
+    return hashlib.sha256(matiere.encode()).hexdigest()[:12]
+
+
+def ecart_client(db_path, nom_wifi: str) -> dict:
+    """Ce client est-il au niveau du contrat ? Sinon, pourquoi (motifs lisibles).
+
+    Regles verifiees : civilite renseignee, nom du client, ville/zone, acces plateforme.
+    Aucun nom n'est reecrit, aucune civilite n'est devinee.
+    """
+    nom = normaliser(nom_wifi, 24)
+    fiche = client_wifi(db_path, nom) or {}
+    motifs = []
+    if not normaliser_civilite(fiche.get("civilite")):
+        motifs.append("civilité absente")
+    if not (fiche.get("nom_client") or "").strip():
+        motifs.append("nom du client absent")
+    if not (fiche.get("ville") or "").strip():
+        motifs.append("ville/zone absente")
+    if CONTRAT_CLIENT.get("acces_plateforme") and not a_un_mot_de_passe_client(db_path, nom):
+        motifs.append("pas d'accès à sa plateforme")
+    return {"nom_wifi": nom,
+            "ville": (fiche.get("ville") or "").strip().upper(),
+            "nom_client": (fiche.get("nom_client") or "").strip(),
+            "version": empreinte_contrat(),
+            "statut": "au_niveau" if not motifs else "en_retard",
+            "motifs": motifs}
+
+
+def tableau_conformite(db_path) -> dict:
+    """Tous les clients face au contrat, plus les compteurs pour l'affichage."""
+    conn = connect(db_path)
+    try:
+        noms = [r["nom_wifi"] for r in conn.execute(
+            "SELECT nom_wifi FROM clients_wifi ORDER BY ville, nom_client, nom_wifi")]
+    finally:
+        conn.close()
+    clients = [ecart_client(db_path, nom) for nom in noms]
+    return {"empreinte": empreinte_contrat(),
+            "total": len(clients),
+            "au_niveau": sum(1 for c in clients if c["statut"] == "au_niveau"),
+            "en_retard": sum(1 for c in clients if c["statut"] == "en_retard"),
+            "clients": clients}
+
+
+def corriger_client(db_path, nom_wifi: str) -> list[str]:
+    """Corrections SURES du contrat : jamais une identite devinee, jamais un secret cree.
+
+    - civilite : une valeur libre deja presente est ramenee a MR/MME/MLLE ("Monsieur" ->
+      MR, "M" -> MR) ; une civilite VIDE reste vide ;
+    - pays vide : la valeur par defaut de la base ;
+    - telephone : espaces normalises.
+    """
+    nom = normaliser(nom_wifi, 24)
+    fiche = client_wifi(db_path, nom) or {}
+    if not fiche:
+        return []
+    corrections = []
+    brut = (fiche.get("civilite") or "").strip()
+    propre = normaliser_civilite(brut)
+    if brut and propre and propre != brut:
+        conn = connect(db_path)
+        try:
+            with conn:
+                conn.execute("UPDATE clients_wifi SET civilite = ? WHERE nom_wifi = ?", (propre, nom))
+        finally:
+            conn.close()
+        corrections.append(f"civilité {brut} → {propre}")
+    if not (fiche.get("pays") or "").strip():
+        conn = connect(db_path)
+        try:
+            with conn:
+                conn.execute("UPDATE clients_wifi SET pays = 'COTE D IVOIRE' WHERE nom_wifi = ?",
+                             (nom,))
+        finally:
+            conn.close()
+        corrections.append("pays par défaut")
+    tel = fiche.get("telephone") or ""
+    if tel and normaliser_telephone(tel) != tel:
+        conn = connect(db_path)
+        try:
+            with conn:
+                conn.execute("UPDATE clients_wifi SET telephone = ? WHERE nom_wifi = ?",
+                             (normaliser_telephone(tel), nom))
+        finally:
+            conn.close()
+        corrections.append("téléphone normalisé")
+    return corrections
+
+
+def synchroniser_clients(db_path) -> dict:
+    """Applique les corrections sures a TOUS les clients et rend le compte-rendu.
+
+    A n'appeler qu'apres une validation humaine : le bot passe par `approbations`
+    (action SYNCHRO_CLIENTS) et n'execute ceci que dans la branche ✅.
+    """
+    conn = connect(db_path)
+    try:
+        noms = [r["nom_wifi"] for r in conn.execute(
+            "SELECT nom_wifi FROM clients_wifi ORDER BY ville, nom_client, nom_wifi")]
+    finally:
+        conn.close()
+    details = []
+    for nom in noms:
+        corrections = corriger_client(db_path, nom)
+        etat = ecart_client(db_path, nom)
+        details.append({"nom_wifi": nom, "corrections": corrections,
+                        "statut": etat["statut"], "motifs": etat["motifs"]})
+    return {"empreinte": empreinte_contrat(),
+            "horodatage": _now(),
+            "total": len(details),
+            "au_niveau": sum(1 for d in details if d["statut"] == "au_niveau"),
+            "en_retard": sum(1 for d in details if d["statut"] == "en_retard"),
+            "corriges": sum(1 for d in details if d["corrections"]),
+            "details": details}
 
 
 def duree_lisible(secondes: int) -> str:
@@ -2128,6 +2317,85 @@ def mot_de_passe_wifi(db_path, nom_wifi: str) -> str:
     return ""
 
 
+def definir_routeur_client(db_path, nom_wifi: str, hote: str = "", utilisateur: str = "",
+                           mot_de_passe: str = "") -> tuple[bool, str]:
+    """Enregistre le routeur DU client : hote, compte API et mot de passe (chiffre).
+
+    Un mot de passe vide laisse celui deja enregistre : on peut corriger l'hote ou le
+    compte sans connaitre le mot de passe.
+    """
+    nom = normaliser(nom_wifi, 24)
+    if not nom:
+        return False, "Client inconnu."
+    mdp = (mot_de_passe or "").strip()
+    conn = connect(db_path)
+    try:
+        with conn:
+            cur = conn.execute(
+                "UPDATE clients_wifi SET mikrotik_hote = ?, mikrotik_utilisateur = ?, "
+                "mikrotik_mdp = CASE WHEN ? = '' THEN mikrotik_mdp ELSE ? END "
+                "WHERE nom_wifi = ?",
+                (normaliser_hote(hote), normaliser(utilisateur, 24), mdp, chiffrer(mdp), nom))
+            touche = cur.rowcount > 0
+    finally:
+        conn.close()
+    if not touche:
+        return False, "Client inconnu."
+    return True, f"Routeur du client {nom} enregistre."
+
+
+def supprimer_routeur_client(db_path, nom_wifi: str) -> bool:
+    """Efface le routeur du client (hote, compte et mot de passe)."""
+    nom = normaliser(nom_wifi, 24)
+    conn = connect(db_path)
+    try:
+        with conn:
+            cur = conn.execute("UPDATE clients_wifi SET mikrotik_hote = '', "
+                               "mikrotik_utilisateur = '', mikrotik_mdp = '' WHERE nom_wifi = ?",
+                               (nom,))
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def routeur_client(db_path, nom_wifi: str) -> dict:
+    """Routeur enregistre pour ce client (mot de passe en clair), ou des champs vides."""
+    fiche = client_wifi(db_path, nom_wifi) or {}
+    hote = (fiche.get("mikrotik_hote") or "").strip()
+    return {"hote": hote,
+            "utilisateur": (fiche.get("mikrotik_utilisateur") or "").strip(),
+            "mot_de_passe": dechiffrer(fiche.get("mikrotik_mdp") or ""),
+            "configure": bool(hote)}
+
+
+def mot_de_passe_mikrotik(db_path, nom_wifi: str) -> str:
+    """Mot de passe du routeur du client : le premier des deux choix a la creation."""
+    return routeur_client(db_path, nom_wifi)["mot_de_passe"]
+
+
+def clients_routeurs(db_path, zone: str = "") -> list[dict]:
+    """Tous les clients avec leur routeur et son mot de passe (page d'administration)."""
+    conn = connect(db_path)
+    try:
+        lignes = [dict(l) for l in conn.execute(
+            "SELECT nom_wifi, COALESCE(ville, '') AS ville, COALESCE(pays, '') AS pays, "
+            "COALESCE(nom_client, '') AS nom_client, COALESCE(prenom_client, '') AS prenom_client, "
+            "COALESCE(mikrotik_hote, '') AS hote, "
+            "COALESCE(mikrotik_utilisateur, '') AS utilisateur, "
+            "COALESCE(mikrotik_mdp, '') AS mdp_chiffre "
+            "FROM clients_wifi ORDER BY ville, nom_client, nom_wifi")]
+    finally:
+        conn.close()
+    for ligne in lignes:
+        ligne["mot_de_passe"] = dechiffrer(ligne.pop("mdp_chiffre") or "")
+        ligne["configure"] = bool(ligne["hote"].strip())
+    if zone:
+        cle = slugifier(zone, 40)
+        lignes = [l for l in lignes
+                  if cle in slugifier(l["ville"], 40) or cle in slugifier(l["nom_client"], 40)]
+    return lignes
+
+
 def a_un_mot_de_passe_client(db_path, nom_wifi: str) -> bool:
     conn = connect(db_path)
     try:
@@ -2352,6 +2620,117 @@ def etat_routeurs(db_path, verrou: dict | None = None,
         sortie.append({**routeur, "etat": etat, "joignable": joignable,
                        "detail": detail, "age_s": age})
     return sortie
+
+
+# ---------------------------------------------------------------- triade CIA ---
+# Controle en LECTURE SEULE : chaque valeur sort de monitor.db, de la base client ou
+# des battements. Aucun indicateur n'est invente ; ce qui n'est pas mesurable est dit
+# « non mesurable » plutôt que presente comme vert.
+def etat_cia(db_client, db_monitor, agents: list[dict] | None = None,
+             incidents: list[dict] | None = None, verrou: dict | None = None,
+             routeurs: list[dict] | None = None, empreinte_code: str = "") -> dict:
+    """Triade CIA mesuree sur la plateforme (confidentialite, integrite, disponibilite)."""
+    maintenant = int(time.time())
+    depuis_24h = maintenant - 86400
+    refus = autorises = connexions = 0
+    dernier_refus = 0
+    try:
+        conn = connect(db_monitor)
+        try:
+            refus, dernier_refus = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(ts), 0) FROM events "
+                "WHERE action = 'ACCES_REFUSE' AND ts >= ?", (depuis_24h,)).fetchone()
+            autorises = conn.execute("SELECT COUNT(*) FROM events WHERE action = 'ACCES_AUTORISE' "
+                                     "AND ts >= ?", (depuis_24h,)).fetchone()[0]
+            connexions = conn.execute("SELECT COUNT(*) FROM events WHERE action = 'CONNEXION_CLIENT' "
+                                      "AND ts >= ?", (depuis_24h,)).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+    comptes_clients = 0
+    try:
+        conn = connect(db_client)
+        try:
+            comptes_clients = conn.execute(
+                "SELECT COUNT(*) FROM comptes_client WHERE COALESCE(empreinte, '') <> ''").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+    agents = agents or []
+    actifs = [a for a in agents if a.get("sante") == "actif"]
+    # une brique "inactif" peut l'etre par choix (routeur verrouille) : ce n'est pas une panne
+    inactifs = [a for a in agents if a.get("sante") != "actif"]
+    verrouilles = [a for a in inactifs if "verrouill" in (a.get("detail") or "").lower()]
+    en_panne = [a for a in inactifs if a not in verrouilles]
+    ages = [a.get("age_s") for a in agents if isinstance(a.get("age_s"), (int, float))]
+    age_max = max(ages) if ages else None
+    incidents = incidents or []
+    routeurs = routeurs or []
+    routeurs_ok = [r for r in routeurs if r.get("etat") == "ACTIF"]
+    routeurs_ko = [r for r in routeurs if r.get("etat") in ("HORS-LIGNE", "INCONNU")]
+    en_attente = len(approbations(db_client, "en_attente"))
+
+    confidentialite = {
+        "titre": "Confidentialité",
+        "etat": "ATTENTION" if refus else "OK",
+        "lignes": [
+            ("Accès refusés (24 h)", str(refus)),
+            ("Dernier refus", time.strftime("%d/%m/%Y %H:%M", time.localtime(dernier_refus))
+             if dernier_refus else "aucun"),
+            ("Connexions admin acceptées (24 h)", str(autorises)),
+            ("Connexions clients (24 h)", str(connexions)),
+            ("Comptes clients avec mot de passe", str(comptes_clients)),
+            ("Verrou du routeur", "OUVERT" if (verrou or {}).get("ouvert") else "FERMÉ"),
+        ],
+        "note": ("Les mots de passe clients sont chiffrés-réversibles pour que l'administrateur "
+                 "puisse les relire : c'est un compromis assumé de confidentialité."),
+    }
+    integrite = {
+        "titre": "Intégrité",
+        "etat": "ATTENTION" if en_attente else "OK",
+        "lignes": [
+            ("Empreinte du code en service", empreinte_code or "non calculée"),
+            ("Validations en attente", str(en_attente)),
+            ("Agents suivis", str(len(agents))),
+        ],
+        "note": ("Toute action sensible passe par la table approbations : rien ne s'exécute "
+                 "sans un ✅. L'empreinte du code permet de repérer qu'une machine ne tourne "
+                 "pas sur la même version."),
+    }
+    if not agents:
+        etat_dispo, motif = "INCONNU", "service de surveillance muet : aucun battement lisible"
+    elif incidents:
+        etat_dispo, motif = "ATTENTION", f"{len(incidents)} incident(s) ouvert(s)"
+    elif routeurs_ko:
+        etat_dispo, motif = "ATTENTION", f"{len(routeurs_ko)} routeur(s) non joignable(s)"
+    elif en_panne:
+        etat_dispo, motif = "ATTENTION", f"{len(en_panne)} brique(s) hors service"
+    elif verrouilles:
+        etat_dispo = "OK"
+        motif = (f"{len(verrouilles)} brique(s) inactive(s) par choix : routeur verrouillé "
+                 "(présente la clé avec /cle pour l'autoriser)")
+    else:
+        etat_dispo, motif = "OK", "toutes les briques battent"
+    disponibilite = {
+        "titre": "Disponibilité",
+        "etat": etat_dispo,
+        "lignes": [
+            ("Briques actives", f"{len(actifs)}/{len(agents)}"),
+            ("Inactives par choix (verrou)", str(len(verrouilles))),
+            ("Battement le plus ancien", f"{age_max} s" if age_max is not None else "—"),
+            ("Incidents ouverts", str(len(incidents))),
+            ("Routeurs joignables", f"{len(routeurs_ok)}/{len(routeurs)}" if routeurs else "aucun déclaré"),
+        ],
+        "note": motif,
+    }
+    piliers = [confidentialite, integrite, disponibilite]
+    etats = {p["etat"] for p in piliers}
+    global_etat = "ATTENTION" if etats & {"ATTENTION", "INCONNU"} else "OK"
+    return {"global": global_etat, "piliers": piliers, "horodatage": _now()}
 
 
 def coupures_tarifs(db_path) -> list[dict]:

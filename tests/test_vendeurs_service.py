@@ -66,15 +66,22 @@ def main() -> None:
     client = httpx.Client(base_url=f"http://127.0.0.1:{serveur.server_address[1]}",
                           follow_redirects=False, timeout=5)
     code, slug = service["code"], service["slug"]
+    sesscli = {"sesscli": portail.jeton_client(service["wifi"])}
 
     print("== le bouton, sur le lien du client ==")
     r = client.get(f"/s/{code}")
+    verifie("sans session client : renvoi vers la connexion",
+            r.status_code == 302 and "/client/login" in r.headers.get("location", ""),
+            r.headers.get("location", ""))
+    r = client.get(f"/s/{code}", cookies=sesscli)
     verifie("page du service servie", r.status_code == 200, str(r.status_code))
     verifie("bouton « Mes vendeurs » present",
             f'href="/s/{code}/vendeurs"' in r.text and "Mes vendeurs" in r.text, "")
 
-    print("== l'annuaire (lien jeton, sans session) ==")
-    r = client.get(f"/s/{code}/vendeurs")
+    print("== l'annuaire (lien jeton + session client) ==")
+    verifie("annuaire sans session : renvoi vers la connexion",
+            client.get(f"/s/{code}/vendeurs").status_code == 302, "")
+    r = client.get(f"/s/{code}/vendeurs", cookies=sesscli)
     verifie("annuaire servi sans session", r.status_code == 200, str(r.status_code))
     vue = texte(r.text)
     for etiquette in ("Nom", "Prénom", "Civilité", "Téléphone", "E-mail", "Ajouté le"):

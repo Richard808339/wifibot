@@ -33,7 +33,7 @@ import journal as journal_mod
 import securite
 import tableaux
 from config import (ADMIN_PASSWORD_HASH, BASE, BOT_LABEL, CLIENT_BOT_USERNAME,
-                    CLIENT_MONTRE_VENDEURS, DB_CLIENT, MIKROTIK_HOST, MIKROTIK_PORT,
+                    CLIENT_MONTRE_VENDEURS, DB_CLIENT, DB_MONITOR, MIKROTIK_HOST, MIKROTIK_PORT,
                     MONITOR_URL, PORTAL_URL)
 
 import verrou
@@ -48,6 +48,16 @@ VITRINE_DIR = Path(os.environ.get("VITRINE_DIR") or (BASE.parent / "SEOAgents" /
 # worker construits ici. Aucune dependance : trois routes publiques suffisent.
 ICONES_DIR = BASE / "static"
 DEMARRAGE_CLIENT = re.compile(r"/(?:s|client)/[A-Za-z0-9_-]{1,40}")
+# Retour apres connexion client : uniquement un lien de service (jamais une URL libre).
+SUITE_CLIENT = re.compile(r"^/s/[A-Za-z0-9_-]{4,40}(?:/(?:vendeurs|pdf))?$")
+
+
+def suite_client(valeur: str) -> str:
+    """Page de retour apres connexion : un lien /s/... seulement, sinon ma plateforme."""
+    valeur = (valeur or "").strip()
+    return valeur if SUITE_CLIENT.fullmatch(valeur) else "/mon-espace"
+
+
 SERVICE_WORKER = (b"self.addEventListener('install',function(e){self.skipWaiting()});\n"
                   b"self.addEventListener('activate',function(e){self.clients.claim()});\n"
                   b"// aucun cache : les pages du portail doivent rester fraiches\n"
@@ -630,6 +640,7 @@ def page_service(s: dict) -> bytes:
     corps = f"""
 <div class="barre">
   <a class="bouton" href="/s/{html.escape(s['code'])}/vendeurs">👥 Mes vendeurs</a>
+  <a class="bouton" href="/mes-tickets">🎟 Mes tickets</a>
   {bouton_imprimer(f"/s/{s['code']}/pdf")}
   <a class="bouton" href="/s/{html.escape(s['code'])}/pdf">📄 Télécharger / Sauvegarder en PDF</a>
   {f'<a class="bouton" href="/vitrine/{html.escape(s["slug"])}">🌐 Voir la vitrine</a>'
@@ -1044,7 +1055,7 @@ def page_client(d: dict, noms: list[str] | None = None) -> bytes:
 
 <h2>Identité</h2>
 <div class="carreaux">
-  <div class="carreau"><span>Civilité</span><b>{html.escape(d['civilite'] or '—')}</b></div>
+  <div class="carreau"><span>Civilité</span><b>{html.escape(core.civilite_courte(d['civilite']) or '—')}</b></div>
   <div class="carreau"><span>Zone</span><b>{html.escape(d['zone'] or '—')}</b></div>
   <div class="carreau"><span>Téléphone</span><b>{html.escape(f['telephone'] or '—')}</b></div>
   <div class="carreau"><span>E-mail</span><b>{mail}</b></div>
@@ -1297,7 +1308,7 @@ def wifi_de_session_client(valeur: str) -> str | None:
 
 
 def page_client_login(client: dict, creation: bool = False, erreur: str = "",
-                      flash: str = "") -> bytes:
+                      flash: str = "", suite: str = "") -> bytes:
     """Connexion du client a SA plateforme : creation du mot de passe ou saisie."""
     nom = client["nom_wifi"]
     civ = core.civilite_courte(client.get("civilite"))
@@ -1306,25 +1317,39 @@ def page_client_login(client: dict, creation: bool = False, erreur: str = "",
     if creation:
         titre = "Créer votre mot de passe"
         aide = ("Première connexion : deux choix possibles — garder le mot de passe de votre "
-                "Wi-Fi (celui de vos tablettes), ou en créer un nouveau (8 caractères minimum). "
-                "Il est le vôtre : personne d'autre ne l'utilise.")
+                "routeur MikroTik (ou celui de votre Wi-Fi), ou en créer un nouveau "
+                "(8 caractères minimum). Il est le vôtre : personne d'autre ne l'utilise.")
         mdp_wifi = core.mot_de_passe_wifi(DB_CLIENT, nom)
-        apercu = (mdp_wifi[:2] + "•" * max(0, min(len(mdp_wifi) - 2, 6))) if mdp_wifi else ""
-        option_wifi = (
-            f'<label class="choix"><input type="radio" name="source" value="wifi" checked>'
-            f' Utiliser le mot de passe de mon Wi-Fi <code>{html.escape(apercu)}</code></label>'
-            if mdp_wifi else
-            '<label class="choix"><input type="radio" name="source" value="wifi" disabled>'
-            ' Utiliser le mot de passe de mon Wi-Fi '
-            '<i>— aucun mot de passe Wi-Fi enregistré pour ce service</i></label>')
+        mdp_routeur = core.mot_de_passe_mikrotik(DB_CLIENT, nom)
+
+        def apercu(valeur: str) -> str:
+            return valeur[:2] + "•" * max(0, min(len(valeur) - 2, 6)) if valeur else ""
+
+        options = []
+        if mdp_routeur:
+            options.append(
+                '<label class="choix"><input type="radio" name="source" value="routeur" checked>'
+                f' Utiliser le mot de passe de mon routeur MikroTik '
+                f'<code>{html.escape(apercu(mdp_routeur))}</code></label>')
+        if mdp_wifi:
+            coche = "" if mdp_routeur else " checked"
+            options.append(
+                f'<label class="choix"><input type="radio" name="source" value="wifi"{coche}>'
+                f' Utiliser le mot de passe de mon Wi-Fi <code>{html.escape(apercu(mdp_wifi))}</code>'
+                '</label>')
+        if not options:
+            options.append(
+                '<label class="choix"><input type="radio" name="source" value="wifi" disabled>'
+                ' Utiliser le mot de passe de mon Wi-Fi '
+                '<i>— aucun mot de passe Wi-Fi ni de routeur enregistré pour ce service</i></label>')
+        options.append('<label class="choix"><input type="radio" name="source" value="nouveau">'
+                       ' Créer un nouveau mot de passe</label>')
+        choix = ('<div class="rangee" style="flex-direction:column;gap:8px">'
+                 + "".join(options) + '</div>')
         champs = ('<label>Nouveau mot de passe<input type="password" name="mdp" minlength="8" '
                   'autocomplete="new-password" placeholder="obligatoire si vous créez"></label>'
                   '<label>Confirmation<input type="password" name="mdp2" minlength="8" '
                   'autocomplete="new-password"></label>')
-        choix = ('<div class="rangee" style="flex-direction:column;gap:8px">'
-                 + option_wifi +
-                 '<label class="choix"><input type="radio" name="source" value="nouveau">'
-                 ' Créer un nouveau mot de passe</label></div>')
         action = "creer"
     else:
         titre = "Connexion à votre plateforme"
@@ -1340,6 +1365,7 @@ def page_client_login(client: dict, creation: bool = False, erreur: str = "",
 <form class="crud" method="post" action="/client/login">
   <input type="hidden" name="wifi" value="{html.escape(nom)}">
   <input type="hidden" name="action" value="{action}">
+  {f'<input type="hidden" name="suite" value="{html.escape(suite)}">' if suite else ''}
   {choix}
   <div class="rangee">{champs}</div>
   <button type="submit">🔓 {"Créer et entrer" if creation else "Entrer"}</button>
@@ -1349,6 +1375,49 @@ de vous le redonner. Vous verrez uniquement vos vendeurs, vos tickets et vos pro
 jamais les données d'un autre client.</p>"""
     return _page("Plateforme client", corps, connecte=False,
                  entete=f"📶 {nom} — Plateforme client")
+
+
+def page_mes_tickets(nom_wifi: str, lignes: list[dict], comptes: dict) -> bytes:
+    """Les tickets du client : numéros, coupure, durée, vendeur, dates, état.
+
+    Lecture seule et strictement limitée à SES tickets (aucun ticket d'un autre client,
+    aucun V/A/M, aucun agent interne). Chaque numéro de ticket est copiable d'un appui.
+    """
+    etats = {"disponible": ("🟢", "disponible", "on"), "utilise": ("✅", "utilisé", "on"),
+             "vendu": ("✅", "vendu", "on"), "expire": ("⚠️", "expiré", "off")}
+    rangees = ""
+    for rang, t in enumerate(lignes, start=1):
+        icone, libelle, classe = etats.get(t["statut"], ("•", t["statut"] or "—", ""))
+        rangees += (f"<tr><td>{rang}</td>"
+                    f"<td><code>{html.escape(t['code'])}</code></td>"
+                    f"<td>{int(t['coupure'])} F</td>"
+                    f"<td>{html.escape(t['duree'] or '—')}</td>"
+                    f"<td>{html.escape(t['vendeur'] or '—')}</td>"
+                    f"<td>{html.escape(t['emis'] or '—')}</td>"
+                    f"<td>{html.escape(t['utilise_le'] or '—')}</td>"
+                    f"<td class='{classe}'>{icone} {html.escape(libelle)}</td></tr>")
+    fiche = core.client_wifi(DB_CLIENT, nom_wifi) or {}
+    lieu = ", ".join(x for x in ((fiche.get("ville") or ""), (fiche.get("pays") or "")) if x)
+    corps = f"""<p class="barre">
+<a class="bouton" href="/mon-espace">⬅️ Ma plateforme</a>
+<a class="bouton" href="/client/logout">🚪 Quitter</a></p>
+<h2>Mes tickets — {html.escape(nom_wifi)}{f' · {html.escape(lieu)}' if lieu else ''}</h2>
+<div class="grid">
+<div class="card"><span>Disponibles</span><b>{comptes.get('disponible', 0)}</b></div>
+<div class="card"><span>Utilisés</span><b>{comptes.get('utilise', 0)}</b></div>
+<div class="card"><span>Expirés</span><b>{comptes.get('expire', 0)}</b></div>
+<div class="card"><span>Total</span><b>{comptes.get('total', 0)}</b></div>
+</div>
+<p class="indice">↔️ Fais glisser le tableau pour voir toutes les colonnes.</p>
+<div class="tableau"><table><tr><th>N°</th><th>Ticket</th><th>Coupure</th><th>Durée</th>
+<th>Vendeur</th><th>Émis le</th><th>Utilisé le</th><th>État</th></tr>
+{(rangees or '<tr><td colspan="8">Aucun ticket pour le moment.</td></tr>')}
+</table></div>
+<p style="color:#94a3b8;font-size:13px">{len(lignes)} ticket(s) affiché(s) — les plus récents
+d'abord. Vous ne voyez que les tickets de votre Wi-Fi ; aucune donnée d'un autre client,
+aucun tableau de bord interne.</p>"""
+    return _page(f"Mes tickets — {nom_wifi}", corps, connecte=False,
+                 entete=f"🎟 {nom_wifi} — Mes tickets")
 
 
 def resume_client(nom_wifi: str) -> dict:
@@ -1398,7 +1467,9 @@ def page_mon_espace(resume: dict) -> bytes:
                      f"{lignes}</table>")
     if not blocs:
         blocs.append("<p>Aucun vendeur rattaché à votre Wi-Fi pour le moment.</p>")
-    corps = f"""<p class="barre"><a class="bouton" href="/client/login?wifi={html.escape(resume['nom_wifi'])}">🔓 Changer de compte</a>
+    corps = f"""<p class="barre">
+<a class="bouton" href="/mes-tickets">🎟 Mes tickets</a>
+<a class="bouton" href="/client/login?wifi={html.escape(resume['nom_wifi'])}">🔓 Changer de compte</a>
 <a class="bouton" href="/client/logout">🚪 Quitter</a></p>
 <p class="identite">{html.escape(identite)} · <code>{html.escape(resume['nom_wifi'])}</code>
 {f" · {html.escape(fiche.get('ville'))}" if fiche.get("ville") else ""}</p>
@@ -1445,8 +1516,9 @@ def page_comptes_clients(lignes: list[dict], flash: str = "", erreur: bool = Fal
             f"<button name='action' value='retirer' class='btn-danger'>🗑</button></form></td></tr>"
             for l in par_ville[ville])
         blocs.append(f"<h2>{html.escape(ville)} — {len(par_ville[ville])} client(s)</h2>"
-                     "<table><tr><th>Client</th><th>Mot de passe</th><th>Modifié le</th>"
-                     f"<th></th><th></th></tr>{rangees}</table>")
+                     "<div class=\"tableau\"><table><tr><th>Client</th><th>Mot de passe</th>"
+                     "<th>Modifié le</th><th>Sa plateforme</th><th>Nouveau</th><th>Retirer</th></tr>"
+                     f"{rangees}</table></div>")
     if not blocs:
         blocs.append("<p>Aucun client déclaré.</p>")
     corps = f"""{_flash(flash, erreur)}
@@ -1461,8 +1533,154 @@ qui l'a oublié. « 🔁 Nouveau » génère un mot de passe neuf et l'affiche i
   <button type="submit">Filtrer</button>
 </form>
 <datalist id="zones-connues">{options_zones()}</datalist>
+<p><a class="bouton" href="/comptes/routeurs">📡 Routeurs des clients</a></p>
 {"".join(blocs)}"""
     return _page("Mots de passe clients", corps)
+
+
+def page_routeurs_clients(lignes: list[dict], zone: str = "", flash: str = "",
+                          erreur: bool = False) -> bytes:
+    """Administrateur : le routeur MikroTik de chaque client, groupé par zone.
+
+    Le mot de passe est montré en clair pour la même raison que celui du client : le
+    redonner quand il est oublié. Un mot de passe vide à l'enregistrement laisse
+    l'ancien en place.
+    """
+    par_zone: dict[str, list[dict]] = {}
+    for ligne in lignes:
+        par_zone.setdefault((ligne["ville"] or "ZONE NON RENSEIGNEE").upper(), []).append(ligne)
+    blocs = []
+    for nom_zone in sorted(par_zone):
+        rangees = "".join(
+            f"<tr><td><b>{html.escape(l['nom_client'] or l['nom_wifi'])}</b> "
+            f"{html.escape(l['prenom_client'] or '')}<br>"
+            f"<small><code>{html.escape(l['nom_wifi'])}</code></small></td>"
+            "<td><form method='post' action='/comptes/routeurs' "
+            "style='display:flex;gap:6px;flex-wrap:wrap;margin:0'>"
+            f"<input type='hidden' name='wifi' value='{html.escape(l['nom_wifi'])}'>"
+            f"<input name='hote' value='{html.escape(l['hote'])}' placeholder='192.168.88.1' "
+            "style='flex:0 1 150px;min-width:0' aria-label='Hote'>"
+            f"<input name='utilisateur' value='{html.escape(l['utilisateur'])}' "
+            "placeholder='api' style='flex:0 1 90px;min-width:0' aria-label='Compte'>"
+            f"<input name='mot_de_passe' value='{html.escape(l['mot_de_passe'])}' "
+            "placeholder='mot de passe' style='flex:1 1 150px;min-width:0' "
+            "aria-label='Mot de passe'>"
+            "<button type='submit' name='action' value='enregistrer' "
+            "style='width:auto;padding:8px 14px'>💾 Enregistrer</button>"
+            "<button type='submit' name='action' value='retirer' class='btn-danger' "
+            "style='width:auto;padding:8px 12px' title='Retirer ce routeur'>🗑</button>"
+            "</form></td>"
+            for l in par_zone[nom_zone])
+        blocs.append(f"<h2>{html.escape(nom_zone)} — {len(par_zone[nom_zone])} client(s)</h2>"
+                     "<div class=\"tableau\"><table><tr><th>Client</th>"
+                     "<th>Routeur — hôte · compte · mot de passe</th></tr>"
+                     f"{rangees}</table></div>")
+    if not blocs:
+        blocs.append("<p>Aucun client déclaré.</p>")
+    corps = f"""{_flash(flash, erreur)}
+<h2>Routeurs des clients</h2>
+<p style="color:#94a3b8;font-size:13px">Chaque client peut avoir SON routeur MikroTik
+(hôte, compte API, mot de passe). Le mot de passe est chiffré en base et n'est déchiffré que
+pour cette page : il sert au premier choix proposé au client (« garder le mot de passe de mon
+routeur »). Laisser le champ vide conserve le mot de passe déjà enregistré.</p>
+<p><a class="bouton" href="/comptes">🔑 Mots de passe clients</a></p>
+<form class="recherche" method="get" action="/comptes/routeurs">
+  <input name="zone" value="{html.escape(zone)}" placeholder="Filtrer par zone (Soubré, Cocody…)"
+    list="zones-connues">
+  <button type="submit">Filtrer</button>
+</form>
+<datalist id="zones-connues">{options_zones()}</datalist>
+{"".join(blocs)}"""
+    return _page("Routeurs des clients", corps)
+
+
+def page_conformite(tableau: dict) -> bytes:
+    """Administrateur : chaque client face au contrat commun (l'« Etos » du projet).
+
+    Le contrat est défini dans le code (`core.CONTRAT_CLIENT`) : son empreinte change
+    dès qu'une règle change, sans fichier maître à maintenir.
+    """
+    par_zone: dict[str, list[dict]] = {}
+    for client in tableau.get("clients", []):
+        par_zone.setdefault(client["ville"] or "ZONE NON RENSEIGNEE", []).append(client)
+    blocs = []
+    for nom_zone in sorted(par_zone):
+        rangees = ""
+        for client in par_zone[nom_zone]:
+            au_niveau = client["statut"] == "au_niveau"
+            etat = "✅ Au niveau" if au_niveau else "⚠️ En retard"
+            motifs = "—" if au_niveau else html.escape(" · ".join(client["motifs"]))
+            rangees += (f"<tr><td><b>{html.escape(client['nom_client'] or '—')}</b><br>"
+                        f"<small><code>{html.escape(client['nom_wifi'])}</code></small></td>"
+                        f"<td class='{'on' if au_niveau else 'off'}'>{etat}</td>"
+                        f"<td>{motifs}</td></tr>")
+        blocs.append(f"<h2>{html.escape(nom_zone)} — {len(par_zone[nom_zone])} client(s)</h2>"
+                     "<div class=\"tableau\"><table><tr><th>Client</th><th>Statut</th>"
+                     f"<th>Motifs</th></tr>{rangees}</table></div>")
+    if not blocs:
+        blocs.append("<p>Aucun client déclaré.</p>")
+    corps = f"""<p class="barre">
+<a class="bouton" href="/dashboard">⬅️ Tableau de bord</a>
+<a class="bouton" href="/comptes">🔑 Mots de passe clients</a></p>
+<h2>Conformité des clients au contrat</h2>
+<p class="maj">Contrat {html.escape(tableau.get('empreinte', ''))} ·
+{tableau.get('au_niveau', 0)}/{tableau.get('total', 0)} au niveau ·
+{tableau.get('en_retard', 0)} en retard</p>
+<p style="color:#94a3b8;font-size:13px">Le contrat est défini une seule fois dans le code
+(<code>core.CONTRAT_CLIENT</code>) : civilité renseignée, nom du client, ville/zone, accès à sa
+plateforme. La synchronisation globale (bot de surveillance → « 🔄 Synchroniser les clients »)
+n'applique que des corrections sûres : elle ne devine jamais une civilité et ne crée jamais de
+mot de passe.</p>
+{"".join(blocs)}"""
+    return _page("Conformité des clients", corps)
+
+
+def empreinte_code() -> str:
+    """Empreinte courte du code qui tourne (core.py + portail.py) : repere une version differente."""
+    import hashlib
+    morceaux = []
+    for nom in ("core.py", "portail.py"):
+        try:
+            morceaux.append((BASE / nom).read_bytes())
+        except OSError:
+            continue
+    if not morceaux:
+        return ""
+    return hashlib.sha256(b"|".join(morceaux)).hexdigest()[:12]
+
+
+def etat_incidents() -> list[dict]:
+    """Incidents ouverts publies par la surveillance (jamais bloquant)."""
+    try:
+        import httpx
+        reponse = httpx.get(f"{MONITOR_URL}/incidents", timeout=1.5)
+        if reponse.status_code == 200:
+            return reponse.json().get("incidents", [])
+    except Exception:
+        pass
+    return []
+
+
+def page_cia(etat: dict) -> bytes:
+    """Triade CIA en lecture seule, calculee sur les donnees reelles."""
+    icone = {"OK": "🟢", "ATTENTION": "🟠", "INCONNU": "⚪"}
+    cartes = "".join(
+        f"<div class='card'><span>{icone.get(p['etat'], '⚪')} {html.escape(p['titre'])}</span>"
+        f"<b>{html.escape(p['etat'])}</b></div>" for p in etat["piliers"])
+    blocs = []
+    for pilier in etat["piliers"]:
+        lignes = "".join(
+            f"<tr><th>{html.escape(cle)}</th><td>{html.escape(valeur)}</td></tr>"
+            for cle, valeur in pilier["lignes"])
+        blocs.append(f"<h2>{icone.get(pilier['etat'], '⚪')} {html.escape(pilier['titre'])} — "
+                     f"{html.escape(pilier['etat'])}</h2><table>{lignes}</table>"
+                     f"<p class='maj'>{html.escape(pilier['note'])}</p>")
+    corps = f"""<div class="grid">{cartes}</div>
+<p style="color:#94a3b8;font-size:13px">Relevé du {html.escape(etat['horodatage'])} —
+lecture seule, aucun indicateur n'est calculé à partir d'autre chose que monitor.db,
+la base client et les battements. Ce qui n'est pas mesurable est affiché INCONNU.</p>
+{"".join(blocs)}"""
+    return _page("Contrôle CIA", corps)
 
 
 def page_zones(zone: str = "", resultats: list[dict] | None = None,
@@ -1730,7 +1948,8 @@ def page_bord(fiches: list[dict], etat_bots: list[dict], alertes: list[str],
         return f"• {html.escape(nom)}{numero}{inactif}"
 
     def _client_cellule(client: dict) -> str:
-        nom = " ".join(x for x in ((client.get("civilite") or ""), client.get("nom_client") or "",
+        nom = " ".join(x for x in ((core.civilite_courte(client.get("civilite")) or ""),
+                                   client.get("nom_client") or "",
                                    client.get("prenom_client") or "") if x).strip() or "—"
         petit = f" · {html.escape(client['numero'])}" if client.get("numero") else ""
         return (f"<b>{html.escape(nom)}</b><br><small>"
@@ -1775,6 +1994,9 @@ def page_bord(fiches: list[dict], etat_bots: list[dict], alertes: list[str],
 <a class="bouton" href="/rapports">📊 Rapports clients</a>
 <a class="bouton" href="/routeurs">📡 Routeurs par zone</a>
 <a class="bouton" href="/comptes">🔑 Mots de passe clients</a>
+<a class="bouton" href="/comptes/routeurs">📡 Routeurs des clients</a>
+<a class="bouton" href="/conformite">✅ Conformité des clients</a>
+<a class="bouton" href="/cia">🛡 Contrôle CIA</a>
 <a class="bouton" href="/securite">🔒 Sécurité — référentiel des 34 risques</a>
 <a class="bouton" href="/agent">🤖 Fiche agent</a></p>
 {f'<p class="fait">{html.escape(flash)}</p>' if flash else ''}
@@ -2108,6 +2330,13 @@ class Portail(BaseHTTPRequestHandler):
         """Wi-Fi du client connecte (cookie sesscli), ou None. Un jeton admin est refuse."""
         return wifi_de_session_client(self._biscuit("sesscli"))
 
+    def _client_autorise(self, nom_wifi: str) -> bool:
+        """Le cookie client porte-t-il bien CE Wi-Fi ? Un jeton admin ne compte pas."""
+        wifi = self._wifi_client()
+        if not wifi or not nom_wifi:
+            return False
+        return core.normaliser(wifi, 24) == core.normaliser(nom_wifi, 24)
+
     def _session(self) -> bool:
         brut = self.headers.get("Cookie")
         if not brut:
@@ -2195,6 +2424,14 @@ class Portail(BaseHTTPRequestHandler):
                                                 "<p>Ce lien de service n'est plus valable.</p>",
                                                 connecte=False))
             LIMITEUR_CODES.reussite(self._ip())
+            # le lien du client exige SON mot de passe : sans session pour ce Wi-Fi, on
+            # l'envoie creer/entrer son mot de passe, puis revenir exactement ici.
+            if not self._client_autorise(service["wifi"]):
+                if log:
+                    log.info("lien client %s : session absente, renvoi vers la connexion",
+                             service["wifi"])
+                return self._rediriger(
+                    f"/client/login?wifi={quote(service['wifi'])}&suite={quote(chemin)}")
             if len(morceaux) > 2 and morceaux[2] == "vendeurs":
                 # annuaire du service : meme lien jeton que la page, aucune donnee
                 # technique (ni mot de passe ni tablette)
@@ -2327,12 +2564,14 @@ class Portail(BaseHTTPRequestHandler):
                                                 "<p>Ce Wi-Fi n'existe pas sur cette plateforme.</p>",
                                                 connecte=False))
             creation = not core.a_un_mot_de_passe_client(DB_CLIENT, fiche["nom_wifi"])
+            suite = suite_client((requete.get("suite") or [""])[0])
             if log:
                 log.info("page de connexion client %s (%s)", fiche["nom_wifi"],
                          "creation" if creation else "saisie")
             return self._envoyer(200, page_client_login(fiche, creation,
                                                         (requete.get("err") or [""])[0],
-                                                        (requete.get("fait") or [""])[0]))
+                                                        (requete.get("fait") or [""])[0],
+                                                        "" if suite == "/mon-espace" else suite))
 
         if chemin == "/mon-espace":
             wifi = self._wifi_client()
@@ -2341,6 +2580,34 @@ class Portail(BaseHTTPRequestHandler):
             if log:
                 log.info("espace client %s", wifi)
             return self._envoyer(200, page_mon_espace(resume_client(wifi)))
+
+        if chemin == "/mes-tickets":
+            # tickets du client connecte : sa session seulement, jamais ceux d'un autre
+            wifi = self._wifi_client()
+            if not wifi:
+                return self._rediriger("/client/login")
+            if log:
+                log.info("tickets du client %s", wifi)
+            return self._envoyer(200, page_mes_tickets(
+                wifi, core.tickets_du_client(DB_CLIENT, wifi),
+                core.compte_tickets_client(DB_CLIENT, wifi)))
+
+        if chemin == "/cia":
+            # triade CIA en lecture seule, calculee sur les donnees reelles
+            if not self._session():
+                return self._rediriger("/")
+            verrou = core.verrou_routeur(DB_CLIENT)
+            etat = core.etat_cia(DB_CLIENT, DB_MONITOR, etat_agents(), etat_incidents(), verrou,
+                                 core.etat_routeurs(DB_CLIENT, verrou), empreinte_code())
+            if log:
+                log.info("controle CIA : %s", etat["global"])
+            return self._envoyer(200, page_cia(etat))
+
+        if chemin == "/conformite":
+            # contrat commun (civilité, nom, ville, accès plateforme) : lecture admin
+            if not self._session():
+                return self._rediriger("/")
+            return self._envoyer(200, page_conformite(core.tableau_conformite(DB_CLIENT)))
 
         if chemin == "/comptes":
             if not self._session():
@@ -2354,6 +2621,21 @@ class Portail(BaseHTTPRequestHandler):
                 core.comptes_clients(DB_CLIENT, (requete.get("zone") or [""])[0].strip()),
                 messages.get(fait, ""), fait == "refus",
                 (requete.get("zone") or [""])[0].strip()))
+
+        if chemin == "/comptes/routeurs":
+            # routeur MikroTik de chaque client, groupé par zone (même page protégée que
+            # les mots de passe : session administrateur obligatoire)
+            if not self._session():
+                return self._rediriger("/")
+            requete = parse_qs(urlparse(self.path).query)
+            zone = (requete.get("zone") or [""])[0].strip()
+            fait = (requete.get("fait") or [""])[0]
+            messages = {"enregistre": "Routeur du client enregistré.",
+                        "retire": "Routeur du client retiré.",
+                        "refus": "Opération refusée : client inconnu."}
+            return self._envoyer(200, page_routeurs_clients(
+                core.clients_routeurs(DB_CLIENT, zone), zone, messages.get(fait, ""),
+                fait == "refus"))
 
         if chemin == "/client/logout":
             # sortie de la plateforme client : le cookie de session ne vaut plus rien
@@ -2513,6 +2795,8 @@ class Portail(BaseHTTPRequestHandler):
             return self._post_client_login(donnees)
         if chemin == "/comptes":
             return self._post_comptes(donnees)
+        if chemin == "/comptes/routeurs":
+            return self._post_routeurs_clients(donnees)
         if chemin.startswith("/service/"):
             return self._post_service(chemin, donnees)
         if chemin.startswith("/vendeur/"):
@@ -2569,22 +2853,33 @@ class Portail(BaseHTTPRequestHandler):
         if LIMITEUR.bloque(ip):
             return self._envoyer(429, page_login("Trop d'essais : adresse bloquée 15 minutes."))
         mdp = self._champ(donnees, "mdp")
+        # page de retour demandee par le lien /s/<code> : garde le client sur SON service
+        suite = suite_client(self._champ(donnees, "suite"))
+        retour = "" if suite == "/mon-espace" else f"&suite={quote(suite)}"
         if action == "creer":
             source = self._champ(donnees, "source") or "nouveau"
-            if source == "wifi":
+            if source == "routeur":
+                # premier choix : le mot de passe du routeur MikroTik du client
+                mdp = core.mot_de_passe_mikrotik(DB_CLIENT, wifi)
+                if not mdp:
+                    return self._rediriger(f"/client/login?wifi={wifi}{retour}&err="
+                                           + quote("Aucun mot de passe de routeur enregistré pour "
+                                                   "ce client : choisissez « créer un nouveau mot "
+                                                   "de passe »."))
+            elif source == "wifi":
                 # premier choix : garder le mot de passe qu'il utilise deja sur son Wi-Fi
                 mdp = core.mot_de_passe_wifi(DB_CLIENT, wifi)
                 if not mdp:
-                    return self._rediriger(f"/client/login?wifi={wifi}&err="
+                    return self._rediriger(f"/client/login?wifi={wifi}{retour}&err="
                                            + quote("Aucun mot de passe Wi-Fi enregistré pour ce "
                                                    "service : choisissez « créer un nouveau mot "
                                                    "de passe »."))
             elif mdp != self._champ(donnees, "mdp2"):
-                return self._rediriger(f"/client/login?wifi={wifi}"
+                return self._rediriger(f"/client/login?wifi={wifi}{retour}"
                                        "&err=Les deux mots de passe ne correspondent pas.")
             ok, msg = core.definir_mot_de_passe_client(DB_CLIENT, wifi, mdp, par=f"client:{ip}")
             if not ok:
-                return self._rediriger(f"/client/login?wifi={wifi}&err={quote(msg)}")
+                return self._rediriger(f"/client/login?wifi={wifi}{retour}&err={quote(msg)}")
             evts.publier("MOT_DE_PASSE_CLIENT", wifi, 0,
                          f"cree ({source}) | ip={ip}", bot_id="portail")
             if log:
@@ -2597,13 +2892,13 @@ class Portail(BaseHTTPRequestHandler):
                 if LIMITEUR.bloque(ip):
                     return self._envoyer(429, page_login(
                         "Trop d'essais : adresse bloquée 15 minutes."))
-                return self._rediriger(f"/client/login?wifi={wifi}"
+                return self._rediriger(f"/client/login?wifi={wifi}{retour}"
                                        f"&err=Mot de passe incorrect ({essais}/5).")
             LIMITEUR.reussite(ip)
             evts.publier("CONNEXION_CLIENT", wifi, 0, f"ip={ip}", bot_id="portail")
             if log:
                 log.info("connexion client acceptee : %s depuis %s", wifi, ip)
-        return self._rediriger("/mon-espace", jeton_client(wifi), "sesscli")
+        return self._rediriger(suite, jeton_client(wifi), "sesscli")
 
     def _post_comptes(self, donnees: dict) -> None:
         """Administrateur : regenerer ou retirer le mot de passe d'un client."""
@@ -2625,6 +2920,28 @@ class Portail(BaseHTTPRequestHandler):
                 log.info("mot de passe client regenere pour %s : %s", wifi, ok)
             return self._rediriger("/comptes?fait=regenere" if ok else "/comptes?fait=refus")
         return self._rediriger("/comptes")
+
+    def _post_routeurs_clients(self, donnees: dict) -> None:
+        """Administrateur : enregistre ou retire le routeur MikroTik d'un client."""
+        if not self._session():
+            return self._rediriger("/")
+        action = self._champ(donnees, "action")
+        wifi = self._champ(donnees, "wifi").upper()
+        if action == "retirer":
+            fait = core.supprimer_routeur_client(DB_CLIENT, wifi)
+            evts.publier("ROUTEUR_CLIENT", wifi, 0, f"retire | ip={self._ip()}",
+                         bot_id="portail")
+            return self._rediriger("/comptes/routeurs?fait="
+                                   + ("retire" if fait else "refus"))
+        hote = self._champ(donnees, "hote")
+        utilisateur = self._champ(donnees, "utilisateur")
+        mot_de_passe = self._champ(donnees, "mot_de_passe")
+        ok, message = core.definir_routeur_client(DB_CLIENT, wifi, hote, utilisateur, mot_de_passe)
+        if log:
+            log.info("routeur client %s : hote=%s (%s)", wifi, hote or "-", "ok" if ok else message)
+        evts.publier("ROUTEUR_CLIENT", wifi, 0,
+                     f"enregistre | hote={hote or '-'} | ip={self._ip()}", bot_id="portail")
+        return self._rediriger("/comptes/routeurs?fait=" + ("enregistre" if ok else "refus"))
 
     def _post_routeur(self, donnees: dict) -> None:
         """Enregistre ou retire le routeur d'une zone (session obligatoire)."""

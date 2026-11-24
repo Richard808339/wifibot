@@ -82,8 +82,9 @@ def main() -> None:
 
     pages = [
         ("accueil", "/", None),
-        ("lien client", f"/s/{service['code']}", None),
-        ("annuaire vendeurs", f"/s/{service['code']}/vendeurs", None),
+        ("lien client", f"/s/{service['code']}", {"sesscli": portail.jeton_client("WIFI_TEST")}),
+        ("annuaire vendeurs", f"/s/{service['code']}/vendeurs",
+         {"sesscli": portail.jeton_client("WIFI_TEST")}),
         ("page perso du vendeur", f"/client/{fiche['code_acces']}", None),
         ("tableau de bord", "/dashboard", sess),
         ("page service", f"/service/{service['slug']}", sess),

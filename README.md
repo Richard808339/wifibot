@@ -194,6 +194,94 @@ client. Toutes les pages passent maintenant par `portail.bouton_imprimer(pdf)` :
 Même règle pour le presse-papiers : `copier()` retombe sur une sélection + `execCommand` et, si la
 copie échoue, affiche « ✂️ Sélectionné — copie manuelle » au lieu de mentir avec « Copié ».
 
+## Plateforme du client : mot de passe, connexion, cloisonnement
+
+Le client qui ouvre son lien arrive sur **sa** plateforme, jamais sur l'administration :
+`/client/login?wifi=<NOM>` puis `/mon-espace`. Son cookie de session (`sesscli`) est un jeton
+signé préfixé `client:` — il n'ouvre ni `/dashboard`, ni `/comptes`, ni la moindre page admin.
+
+Première visite, deux choix (`portail.page_client_login`) :
+
+1. **garder le mot de passe de son routeur MikroTik** — quand l'administrateur a enregistré le
+   routeur du client (`/comptes/routeurs`), son mot de passe est proposé masqué et coché en
+   premier ; à défaut, **le mot de passe de son Wi-Fi** (tablettes de ses vendeurs,
+   `core.mot_de_passe_wifi`) est proposé, également masqué. Sans l'un ni l'autre, l'option est
+   désactivée avec le motif ;
+2. **créer un nouveau mot de passe** — 8 caractères minimum, confirmation identique exigée.
+
+Connexion : bon mot de passe → `/mon-espace` ; mauvais → « Mot de passe incorrect (n/5) », et au
+5e essai l'adresse est bloquée 15 minutes (même limiteur que l'admin).
+
+`/mon-espace` ne rend que SES données (`portail.resume_client`) : ses vendeurs, groupés par zone,
+leurs tickets 30 j, leur vendu, leur solde. Aucun vendeur, aucun chiffre d'un autre Wi-Fi.
+`/client/logout` efface le cookie.
+
+**Le lien du client (`/s/<code>`) exige ce mot de passe.** Sans session client valide pour ce
+Wi-Fi, `/s/<code>`, `/s/<code>/vendeurs` et `/s/<code>/pdf` renvoient vers
+`/client/login?wifi=<NOM>&suite=<page>` ; après création ou saisie du bon mot de passe, le client
+retombe exactement sur la page demandée (`?suite=` n'accepte qu'un chemin `/s/...`, sinon
+`/mon-espace` — pas de redirection ouverte). Un jeton administrateur n'ouvre pas le lien client, et
+la session d'un client n'ouvre pas le lien d'un autre Wi-Fi. Conséquence : les liens déjà envoyés
+aux clients ne s'ouvrent plus tant qu'ils n'ont pas créé leur mot de passe — c'est voulu.
+
+Côté administration, `GET /comptes` (bouton « 🔑 Mots de passe clients » sur le tableau de bord)
+liste **tous** les mots de passe, groupés par zone, avec un filtre par zone, « 🔁 Nouveau »
+(génère et affiche un mot de passe neuf) et « 🗑 » (le retire, le client en recréera un).
+
+`GET /comptes/routeurs` (bouton « 📡 Routeurs des clients ») fait de même pour les routeurs
+MikroTik **par client** : hôte, compte API et mot de passe, une ligne par client, groupées par
+zone, avec filtre par zone, « 💾 Enregistrer » et « 🗑 ». Les colonnes sont
+`clients_wifi.mikrotik_hote`, `mikrotik_utilisateur` et `mikrotik_mdp` (chiffré) : sans elles,
+tout passait par le routeur global `MIKROTIK_HOST` du `.env`. Un mot de passe laissé vide
+conserve celui déjà enregistré (on peut corriger l'hôte sans connaître le mot de passe) ;
+`core.routeur_client` / `core.mot_de_passe_mikrotik` les relisent, `core.clients_routeurs` les
+rend par zone.
+
+- Stockage : `comptes_client` garde l'empreinte PBKDF2 (vérification) **et** une copie chiffrée
+  (`core.chiffrer`) que seule cette page déchiffre. C'est ce qui permet de redonner un mot de
+  passe oublié — contrepartie assumée : qui a la machine et la clé peut les lire.
+- La clé est celle des identifiants vendeur (`PORTAL_SECRET` / `ADMIN_PASSWORD_HASH`) : la changer
+  rend les copies illisibles (l'admin regénère alors un mot de passe).
+
+## Mes tickets (espace client)
+
+`GET /mes-tickets` — page « 🎟 Mes tickets » de la plateforme client, derrière le même mot de passe
+(sans session `sesscli` → retour à `/client/login`). Boutons depuis `/mon-espace` et depuis la barre
+du lien `/s/<code>`.
+
+- Tableau **N° · Ticket · Coupure · Durée · Vendeur · Émis le · Utilisé le · État** (🟢 disponible,
+  ✅ utilisé/vendu, ⚠️ expiré), les plus récents d'abord ; compteurs Disponibles / Utilisés /
+  Expirés / Total en tête.
+- `core.tickets_du_client(db, wifi)` filtre `tickets.client_wifi = <WIFI>` **et** rattache les
+  anciennes lignes sans `client_wifi` par le vendeur, à condition qu'il appartienne à ce Wi-Fi :
+  un ticket d'un autre client ne peut pas apparaître (testé dans les deux sens).
+- `core.compte_tickets_client(db, wifi)` donne les comptes par état.
+- La page n'affiche **que** ces tickets : aucun tableau V/A/M, aucun agent interne, aucun lien
+  vers l'administration (vérifié par test).
+
+## Contrat client et synchronisation globale (bot de surveillance)
+
+Il n'y a **pas** de fichier maître à maintenir : le contrat commun vit dans le code
+(`core.CONTRAT_CLIENT`), donc la règle et sa version ne peuvent pas diverger. Son empreinte
+(`core.empreinte_contrat()`, 12 caractères) change dès qu'une règle change.
+
+Ce que le contrat exige de chaque client : civilité renseignée (MR/MME/MLLE), nom du client,
+ville/zone, accès à sa plateforme (mot de passe défini).
+
+- `core.ecart_client(db, wifi)` → `au_niveau` ou `en_retard` + motifs lisibles.
+- `core.tableau_conformite(db)` → tous les clients + compteurs.
+- Portail : `GET /conformite` (session) — une ligne par client, groupée par zone, avec le statut
+  et les motifs ; bouton « ✅ Conformité des clients » sur le tableau de bord.
+- Bot de surveillance : `✅ Conformité` (lecture) et `🔄 Synchroniser les clients`, tous deux dans
+  `clavier_bots`. Le second **ne modifie rien** : il crée une approbation `SYNCHRO_CLIENTS`.
+  Le contrat n'est appliqué que dans la branche `ap:ok`, une seule fois, puis le compte-rendu part
+  au chat demandeur (`Client : OK` / `Client : en retard (motif)`).
+- Corrections appliquées, **sûres uniquement** : une civilité libre déjà présente est ramenée à
+  MR/MME/MLLE (« Monsieur » → MR, « M » → MR), le téléphone est normalisé, le pays vide reçoit la
+  valeur par défaut. Une civilité **vide reste vide** (jamais devinée), un nom n'est jamais
+  réécrit, aucun mot de passe n'est créé par la synchronisation : ces décisions restent humaines,
+  et le client concerné apparaît « en retard » avec son motif.
+
 ## Accès administrateur (mot de passe)
 
 Un seul rôle peut modifier ou supprimer : **l'administrateur**. Tout le reste est en lecture
@@ -913,8 +1001,20 @@ Table `vendeurs` : `tablette`, `mdp_chiffre`, `mdp_maj_le`.
 
 ## Civilité et plateforme client en carreaux
 
-Champ `vendeurs.civilite` : `MME` / `M` (saisie « Madame », « Monsieur », « M », « MME »).
-Affichage long : `Madame` / `Monsieur`. Premier champ du formulaire vendeur.
+Champ `vendeurs.civilite` / `clients_wifi.civilite` : **`MR` / `MME` / `MLLE`** — trois valeurs
+seulement (`core.CIVILITES_CHOIX`). Une saisie libre (« Madame », « M. », « Mademoiselle ») est
+convertie par `core.normaliser_civilite`, jamais stockée telle quelle.
+
+Affichage, une règle par contexte :
+
+- **blocs monospace, tableaux, boutons, carreaux** : forme courte `Mr` / `Mme` / `Mlle`
+  (`core.civilite_courte`, `ui.civilite_lisible`) — le code stocké (`MR`) ne s'affiche jamais ;
+- **phrases** (« Monsieur KOUASSI ALAIN ») : forme longue `core.civilite_longue`
+  (Monsieur / Madame / Mademoiselle) ;
+- formulaire du bot : la civilité se choisit avec trois boutons `Mr` / `Mme` / `Mlle`
+  (`ui.kb_civilite` → `f:v:MR|MME|MLLE`), jamais à la saisie.
+
+Une fiche vide n'affiche rien (pas de tiret) ; une ancienne valeur « Monsieur » s'affiche `Mr`.
 
 Bot client (`cli:espace`) : Wi-Fi → Vendeur → Civilité + nom du client, puis les cases,
 les tarifs et le lien vers sa plateforme. Aucun code technique affiché.
@@ -1000,6 +1100,39 @@ le mot de passe RouterOS reste global (`MIKROTIK_PASS`). Sans ligne dans cette t
   connexion tentée. C'est voulu : une seule clé pour tous les routeurs.
 - Le mot de passe n'étant pas par zone, ce qui est déclaré par zone n'est pas un secret : ne pas
   promettre un cloisonnement des identifiants tant que la table ne porte pas d'empreinte par zone.
+
+## Disponibilité : démarrage automatique
+
+Après une coupure de courant, la pile ne redémarre pas toute seule si rien n'est installé. Deux
+mécanismes, un seul à la fois :
+
+    installer_demarrage.bat                 # copie lancer_silencieux.vbs dans le dossier Demarrage
+    %APPDATA%\...\Startup\WifiBot.vbs       # ce que Windows lance a l'ouverture de session
+
+`lancer_silencieux.vbs` démarre les cinq briques en `pythonw` (aucune fenêtre). L'orchestrateur
+relance en plus une brique morte toutes les 5 minutes au maximum (`DELAI_RELANCE`), mais il ne
+peut rien si lui-même n'est pas lancé : c'est le rôle du démarrage automatique.
+
+Vérification réelle : arrêter toutes les briques, lancer **le script installé** (c'est exactement
+ce que fait Windows au logon), puis exiger 5 battements, portail 200 et 0 incident.
+
+## Contrôle CIA (`/cia`)
+
+Page de lecture seule (session admin) qui mesure les trois piliers sur des données réelles :
+
+    Confidentialité  ACCES_REFUSE sur 24 h, dernier refus, connexions admin et clients,
+                     comptes clients avec mot de passe, état du verrou du routeur
+    Intégrité        empreinte sha256 courte de core.py+portail.py, validations en attente
+    Disponibilité    briques actives, inactives par choix (verrou), battement le plus ancien,
+                     incidents ouverts, routeurs joignables
+
+    core.etat_cia(db_client, db_monitor, agents, incidents, verrou, routeurs, empreinte_code)
+    portail.empreinte_code()        # 12 caracteres, repere une machine sur une autre version
+
+Règles à ne pas casser : aucune valeur n'est inventée. Un service muet donne `INCONNU`, jamais
+`OK`. Une brique `inactif` dont le détail contient « verrouill » est comptée **à part** : c'est le
+verrou du routeur, pas une panne. Les refus d'accès mettent la confidentialité en `ATTENTION` —
+c'est voulu, un refus est un signal, pas un score à cacher.
 
 ## Grille tarifaire
 

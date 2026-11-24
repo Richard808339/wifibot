@@ -110,7 +110,8 @@ def main() -> None:
     verifie("page de connexion : manifeste lie",
             'rel="manifest"' in r.text and "theme-color" in r.text, "")
     verifie("page de connexion : icone Apple liee", 'rel="apple-touch-icon"' in r.text, "")
-    r = client.get(f"/s/{service['code']}")
+    r = client.get(f"/s/{service['code']}",
+                   cookies={"sesscli": portail.jeton_client(service["wifi"])})
     verifie("lien de service : application rattachee a sa page",
             f"/manifest.webmanifest?demarrer=%2Fs%2F{service['code']}" in r.text,
             str(r.status_code))

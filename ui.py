@@ -154,6 +154,19 @@ CHAMPS = [("civilite", "Civilité"), ("nom", "Nom"), ("prenom", "Prénom"),
           ("tablette", "Tablette"), ("mot_de_passe", "Mot de passe")]
 LARGEUR_CASE = 24
 
+# Civilite AFFICHEE (Mr / Mme / Mlle) : la valeur stockee ne doit jamais apparaitre telle
+# quelle dans un message au vendeur ou au client. Les alias sont ceux que la base peut
+# contenir : fiches anciennes ("M", "Monsieur", "Mme", "F") comprises.
+CIVILITES_LISIBLES = {"MR": "Mr", "M": "Mr", "MONSIEUR": "Mr", "H": "Mr", "HOMME": "Mr",
+                      "MME": "Mme", "ME": "Mme", "MM": "Mme", "MADAME": "Mme",
+                      "F": "Mme", "FEMME": "Mme",
+                      "MLLE": "Mlle", "MLE": "Mlle", "MELLE": "Mlle", "MADEMOISELLE": "Mlle"}
+
+
+def civilite_lisible(valeur: str) -> str:
+    """'MR' -> 'Mr', 'Madame' -> 'Mme' ; vide si la civilité n'est pas renseignée."""
+    return CIVILITES_LISIBLES.get((valeur or "").strip().upper().replace(".", ""), "")
+
 
 def _largeur(texte: str) -> int:
     """Largeur d'affichage : les emojis comptent double en monospace."""
@@ -174,11 +187,15 @@ def _case(valeur: str) -> str:
 
 
 def bloc_cases(d: dict) -> str:
-    """Bloc monospace : chaque libelle suivi de sa case alignee."""
+    """Bloc monospace : chaque libelle suivi de sa case alignee.
+
+    La civilite est affichee en clair (Mr / Mme / Mlle), jamais avec son code de stockage.
+    """
     import html as _html
     lignes = []
     for champ, libelle in CHAMPS:
-        lignes.append(f"{libelle:<12}: [ {_case(d.get(champ))} ]")
+        valeur = civilite_lisible(d.get(champ)) if champ == "civilite" else d.get(champ)
+        lignes.append(f"{libelle:<12}: [ {_case(valeur)} ]")
     return "<pre>" + _html.escape("\n".join(lignes)) + "</pre>"
 
 

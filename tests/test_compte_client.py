@@ -169,6 +169,42 @@ def main() -> None:
     verifie("filtre par zone applique",
             "HotspotA2026" in r.text and "MonSecret2026" not in r.text, "")
 
+    print("== le lien /s/<code> exige le mot de passe du client ==")
+    service_a = next(s for s in core.services(DB) if s["wifi"] == "WIFI_A")
+    service_b = next(s for s in core.services(DB) if s["wifi"] == "WIFI_B")
+    r = anon.get(f"/s/{service_a['code']}")
+    verifie("lien sans session : renvoi vers la connexion",
+            r.status_code == 302 and "/client/login" in r.headers.get("location", ""),
+            r.headers.get("location", ""))
+    verifie("la page demandee est conservee pour le retour",
+            "suite=" in r.headers.get("location", "")
+            or "%2Fs%2F" in r.headers.get("location", ""), r.headers.get("location", ""))
+    r = anon.get(f"/s/{service_a['code']}/vendeurs")
+    verifie("annuaire des vendeurs aussi protege", r.status_code == 302, str(r.status_code))
+    r = anon.get(f"/s/{service_a['code']}/pdf")
+    verifie("pdf aussi protege", r.status_code == 302, str(r.status_code))
+    jeton_a = portail.jeton_client("WIFI_A")
+    r = anon.get(f"/s/{service_a['code']}", cookies={"sesscli": jeton_a})
+    verifie("avec SA session : page servie", r.status_code == 200, str(r.status_code))
+    r = anon.get(f"/s/{service_b['code']}", cookies={"sesscli": jeton_a})
+    verifie("la session d'un client n'ouvre pas le lien d'un autre", r.status_code == 302,
+            str(r.status_code))
+    r = anon.get(f"/s/{service_a['code']}", cookies=admin)
+    verifie("un jeton administrateur n'ouvre pas le lien client", r.status_code == 302,
+            str(r.status_code))
+    # retour : apres creation, le client revient sur la page demandee, pas sur /mon-espace
+    core.supprimer_mot_de_passe_client(DB, "WIFI_A")
+    r = anon.post("/client/login", data={"wifi": "WIFI_A", "action": "creer", "source": "wifi",
+                                         "suite": f"/s/{service_a['code']}"})
+    verifie("apres creation, retour sur le lien demande",
+            r.status_code == 302 and r.headers.get("location") == f"/s/{service_a['code']}",
+            r.headers.get("location", ""))
+    r = anon.post("/client/login", data={"wifi": "WIFI_A", "action": "entrer",
+                                         "mdp": "HotspotA2026", "suite": "/dashboard"})
+    verifie("suite hors /s/ refusee (pas de redirection ouverte)",
+            r.status_code == 302 and r.headers.get("location") == "/mon-espace",
+            r.headers.get("location", ""))
+
     print("== restaurer : un nouveau mot de passe genere par l'admin ==")
     r = client.post("/comptes", cookies=admin, data={"action": "regenerer", "wifi": "WIFI_B"})
     verifie("regeneration acceptee", r.status_code == 302 and "regenere" in r.headers.get("location", ""),

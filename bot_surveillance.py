@@ -108,6 +108,7 @@ def clavier_bots(bots: list[dict]) -> KB:
     lignes.append([B("🧩 Agents", "agents"), B("📄 Rapports", "rep:demander")])
     lignes.append([B("🚨 Incidents", "inc:list"), B("⏳ Validations", "ap:list")])
     lignes.append([B("🩺 Budget", "bud:show"), B("🌐 Liens clients", "liens")])
+    lignes.append([B("✅ Conformité", "sync:etat"), B("🔄 Synchroniser les clients", "sync:clients")])
     return KB(lignes)
 
 
@@ -213,6 +214,38 @@ def texte_historique(liste: list[dict]) -> str:
         etat = "clôturé" if i["statut"] == "clos" else "disparu"
         lignes.append(f"• {quand} · <b>{html_echap(i['cause'])}</b> — "
                       f"{html_echap(i['cible'])} ({etat}, {i['occurrences']}×)")
+    return "\n".join(lignes)
+
+
+def texte_conformite(tableau: dict) -> str:
+    """Chaque client face au contrat commun (civilité, nom, ville, accès plateforme)."""
+    lignes = [f"✅ <b>Conformité au contrat {html_echap(tableau['empreinte'])}</b>", "",
+              f"{tableau['au_niveau']}/{tableau['total']} au niveau · "
+              f"{tableau['en_retard']} en retard", ""]
+    if not tableau["clients"]:
+        lignes.append("Aucun client déclaré.")
+    for client in tableau["clients"]:
+        if client["statut"] == "au_niveau":
+            lignes.append(f"✅ <b>{html_echap(client['nom_wifi'])}</b> — au niveau")
+        else:
+            motifs = ", ".join(client["motifs"])
+            lignes.append(f"⚠️ <b>{html_echap(client['nom_wifi'])}</b> — {html_echap(motifs)}")
+    return "\n".join(lignes)
+
+
+def texte_synchro(resultat: dict) -> str:
+    """Compte-rendu de la synchronisation : ce qui a bougé, ce qui reste en retard."""
+    lignes = [f"🔄 <b>Synchronisation terminée</b> · contrat {html_echap(resultat['empreinte'])}",
+              f"{resultat['au_niveau']}/{resultat['total']} au niveau · "
+              f"{resultat['en_retard']} en retard · {resultat['corriges']} corrigé(s)", ""]
+    for detail in resultat["details"]:
+        nom = html_echap(detail["nom_wifi"])
+        if detail["corrections"]:
+            lignes.append(f"✅ {nom} : " + html_echap(", ".join(detail["corrections"])))
+        elif detail["statut"] != "au_niveau":
+            lignes.append(f"⚠️ {nom} : " + html_echap(", ".join(detail["motifs"])))
+        else:
+            lignes.append(f"• {nom} : déjà au niveau")
     return "\n".join(lignes)
 
 
@@ -596,6 +629,18 @@ async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     applique, detail = True, f"Rapport envoyé à {cible}."
                 except Exception as exc:
                     applique, detail = False, f"Envoi impossible : {type(exc).__name__}"
+            elif ligne.get("action") == "SYNCHRO_CLIENTS":
+                # Le contrat est applique ICI, apres le ✅ : jamais au clic du bouton.
+                resultat = core.synchroniser_clients(config.DB_CLIENT)
+                applique = True
+                detail = (f"Contrat {resultat['empreinte']} : {resultat['au_niveau']}/"
+                          f"{resultat['total']} au niveau, {resultat['corriges']} corrigé(s).")
+                cible = int(ligne.get("cible") or chat)
+                try:
+                    await context.bot.send_message(cible, texte_synchro(resultat),
+                                                   parse_mode="HTML")
+                except Exception as exc:
+                    detail += f" Compte-rendu non transmis ({type(exc).__name__})."
             elif ligne.get("action") == "CONTACTER_VENDEUR":
                 chats = core.chats_du_vendeur(config.DB_CLIENT, ligne.get("cible") or "")
                 texte_vendeur = (ligne.get("payload") or "").strip()
@@ -622,6 +667,30 @@ async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await q.edit_message_text(f"{'✅' if ok else '⚠️'} {message}{suite}\n\n" +
                                          ui.texte_approbations(liste),
                                          reply_markup=ui.kb_approbations(liste), parse_mode="HTML")
+
+    if data == "sync:etat":
+        tableau = core.tableau_conformite(config.DB_CLIENT)
+        return await q.edit_message_text(
+            texte_conformite(tableau),
+            reply_markup=KB([[B("🔄 Synchroniser les clients", "sync:clients")],
+                             [B("⬅️ Retour", "refresh")]]), parse_mode="HTML")
+
+    if data == "sync:clients":
+        # Un clic = une demande ; RIEN n'est applique avant le ✅ dans ⏳ Validations.
+        deja = [a for a in core.approbations(config.DB_CLIENT)
+                if a.get("action") == "SYNCHRO_CLIENTS"]
+        if deja:
+            return await q.edit_message_text(
+                f"⏳ Demande #{deja[0]['id']} déjà en attente : valide-la dans ⏳ Validations.",
+                reply_markup=KB([[B("⏳ Validations", "ap:list")],
+                                 [B("⬅️ Retour", "refresh")]]))
+        ident = core.creer_approbation(config.DB_CLIENT, "SYNCHRO_CLIENTS",
+                                       str(update.effective_chat.id),
+                                       "Synchronisation de tous les clients au contrat")
+        return await q.edit_message_text(
+            f"⏳ Demande #{ident} créée.\nRien n'est appliqué avant ton ✅ dans ⏳ Validations.",
+            reply_markup=KB([[B("⏳ Validations", "ap:list")],
+                             [B("⬅️ Retour", "refresh")]]), parse_mode="HTML")
 
     if data == "mk":
         hote = config.MIKROTIK_HOST

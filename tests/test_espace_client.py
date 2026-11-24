@@ -55,7 +55,9 @@ def main() -> None:
     verifie("nom du service", "MILLION_WIFI" in texte)
     verifie("identite : service, zone, vendeur",
             "SOUBRE" in texte and "KOUAME" in texte and "Vendeur" in texte)
-    verifie("civilite affichee", "Madame" in texte or "Monsieur" in texte)
+    verifie("civilite affichee",
+            any(x in texte for x in ("Madame", "Monsieur", "Mademoiselle", "Mme", "Mr", "Mlle"))
+            and ">MME<" not in texte and ">MR<" not in texte)
     verifie("ventes 1 / 7 / 30 jours", "1 jour" in texte and "7 jours" in texte and "30 jours" in texte)
     verifie("montants vendu / verse / reste / manque",
             "Montant vendu" in texte and "Montant versé" in texte

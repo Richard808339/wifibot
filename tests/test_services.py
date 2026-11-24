@@ -64,7 +64,15 @@ def main() -> None:
     client = httpx.Client(base_url=base, timeout=6)
 
     r = client.get(f"/s/{soubre['code']}")
-    verifie("page servie sans mot de passe", r.status_code == 200, str(r.status_code))
+    verifie("lien sans session : renvoi vers la connexion du client",
+            r.status_code == 302 and "/client/login" in r.headers.get("location", ""),
+            r.headers.get("location", ""))
+    verifie("le retour garde la page demandee (suite=)",
+            "suite=%2Fs%2F" in r.headers.get("location", "").replace("/s/", "%2Fs%2F")
+            or "suite=/s/" in r.headers.get("location", ""), r.headers.get("location", ""))
+    cookies = {"sesscli": portail.jeton_client(soubre["wifi"])}
+    r = client.get(f"/s/{soubre['code']}", cookies=cookies)
+    verifie("page servie avec le mot de passe du client", r.status_code == 200, str(r.status_code))
     texte = r.text
     verifie("service et zone affiches", "MILLION_WIFI" in texte and "SOUBRE" in texte)
     verifie("les deux vendeurs listes", "KOUAME" in texte and "YAO" in texte)
@@ -77,7 +85,9 @@ def main() -> None:
     verifie("aucune donnee d'un autre client", "WIFI_ALINO" not in texte and "KONAN" not in texte)
 
     print("== pdf du service ==")
-    r = client.get(f"/s/{soubre['code']}/pdf")
+    verifie("pdf sans session : renvoi vers la connexion",
+            client.get(f"/s/{soubre['code']}/pdf").status_code == 302, "")
+    r = client.get(f"/s/{soubre['code']}/pdf", cookies=cookies)
     verifie("pdf genere", r.status_code == 200 and r.content.startswith(b"%PDF-1.4"),
             str(r.status_code))
     verifie("pdf nomme par service", f"service-{soubre['code']}.pdf" in

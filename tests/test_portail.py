@@ -299,7 +299,8 @@ def main() -> None:
     r = client.get(f"/service/{service_soubre['slug']}")
     verifie("page service affiche la civilité du client",
             r.status_code == 200 and attendu in r.text, f"{r.status_code} {attendu}")
-    r = client.get(f"/s/{service_soubre['code']}")
+    r = client.get(f"/s/{service_soubre['code']}",
+                   cookies={"sesscli": portail.jeton_client("WIFI_SOUBRE")})
     verifie("lien de lecture seule affiche la civilité",
             r.status_code == 200 and attendu in r.text, f"{r.status_code} {attendu}")
     r = client.get("/service/MILLION-WIFI-COCODY")
