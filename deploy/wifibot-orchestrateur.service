@@ -1,0 +1,24 @@
+[Unit]
+Description=WifiBot - agent orchestrateur (surveillance des agents)
+After=network-online.target wifibot-monitor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wifibot
+Group=wifibot
+WorkingDirectory=/opt/wifibot
+EnvironmentFile=/etc/wifibot/wifibot.env
+ExecStart=/opt/wifibot/.venv/bin/python /opt/wifibot/orchestrateur.py
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/wifibot/logs
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

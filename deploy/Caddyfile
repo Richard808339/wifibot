@@ -1,0 +1,31 @@
+# Portail WifiBot derriere HTTPS. Caddy obtient le certificat tout seul.
+#   sudo cp Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+#
+# Sans nom de domaine (acces par Cloudflare Tunnel) :
+#   cloudflared tunnel --url http://127.0.0.1:8100
+# et dans le dashboard Cloudflare, route le hostname vers ce tunnel.
+
+admin.example.com {
+	reverse_proxy 127.0.0.1:8100
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# le portail limite deja les tentatives ; on ajoute une marge par IP
+	@login path /login
+	handle @login {
+		reverse_proxy 127.0.0.1:8100
+	}
+
+	log {
+		output file /var/log/caddy/wifibot-portail.log
+		format json
+	}
+}

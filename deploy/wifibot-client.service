@@ -1,0 +1,23 @@
+[Unit]
+Description=WifiBot - bot client Telegram (menus vendeurs/tickets)
+After=network-online.target wifibot-monitor.service
+Wants=network-online.target wifibot-monitor.service
+
+[Service]
+Type=simple
+User=wifibot
+Group=wifibot
+WorkingDirectory=/opt/wifibot
+EnvironmentFile=/etc/wifibot/wifibot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/wifibot/.venv/bin/python /opt/wifibot/bot_client.py
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/wifibot
+
+[Install]
+WantedBy=multi-user.target

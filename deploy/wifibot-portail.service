@@ -1,0 +1,26 @@
+[Unit]
+Description=WifiBot - portail d'administration
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wifibot
+Group=wifibot
+WorkingDirectory=/opt/wifibot
+EnvironmentFile=/etc/wifibot/wifibot.env
+ExecStart=/opt/wifibot/.venv/bin/python /opt/wifibot/portail.py
+Restart=always
+RestartSec=5
+
+# durcissement : le portail n'ecrit que dans logs/
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/wifibot/logs
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
