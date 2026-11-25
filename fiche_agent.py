@@ -25,11 +25,13 @@ BRIQUES = [
                      "exécuter une commande système"]},
     {"nom": "Bot surveillance", "fichier": "bot_surveillance.py",
      "role": "Supervise les bots, corrèle les signaux en incidents, valide les demandes.",
-     "peut": ["lister tous les vendeurs et leur état", "valider / refuser une approbation",
+     "peut": ["lister les vendeurs et ouvrir leur fiche", "valider / refuser une approbation",
               "rattacher un chat client à un vendeur",
               "regrouper les signaux en incidents (corrélation) et les mémoriser",
-              "clôturer une cause : silence 24 h"],
+              "clôturer une cause : silence 24 h",
+              "relancer une brique muette après approbation (trois scripts seulement)"],
      "ne_peut_pas": ["modifier les tarifs sans approbation", "parler au bot client par Telegram",
+                     "exécuter un autre script que bot_client, bot_surveillance ou portail",
                      "dépasser son budget d'alertes (3 par incident et 24 h, 20 messages par "
                      "heure et par abonné)"]},
     {"nom": "Portail web", "fichier": "portail.py",
@@ -67,7 +69,8 @@ CONNECTEURS = [
     {"nom": "SQLite", "sens": "local", "portee": "million_wifi.db, monitor.db",
      "note": "Chemins fixes, aucune requête construite avec une valeur utilisateur."},
     {"nom": "MikroTik RouterOS", "sens": "sortant, lecture seule", "portee": "8728 / 8729 TLS",
-     "note": "Utilisateur API restreint au groupe lecture."},
+     "note": "Utilisateur API restreint au groupe lecture. TLS sans vérification du certificat "
+             "(routeur à certificat auto-signé) : le lien est chiffré, pas authentifié."},
     {"nom": "Modèle de langage", "sens": "aucun", "portee": "—",
      "note": "Aucun appel LLM, aucun RAG, aucune mémoire conversationnelle."},
     {"nom": "E-mail / scraping", "sens": "aucun", "portee": "—",
@@ -75,7 +78,7 @@ CONNECTEURS = [
 ]
 
 ACCES = [
-    {"role": "Vendeur", "acces": "lien personnel /client/<CODE>",
+    {"role": "Vendeur", "acces": "lien personnel /client/<CODE> (code d'accès de 12 caractères)",
      "peut": ["voir sa fiche : Wi-Fi, tablette, mot de passe, ventes, tickets, tarifs"],
      "ne_peut_pas": ["voir un autre vendeur", "modifier quoi que ce soit", "voir les agents ou la base"]},
     {"role": "Client (opérateur)", "acces": "/client/<slug> et /client/<slug>/securite",

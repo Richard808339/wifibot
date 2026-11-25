@@ -198,8 +198,10 @@ def main() -> int:
     print("== claviers / textes ==")
     kb = ui.menu_principal("MILLION")
     boutons = [b.callback_data for row in kb.inline_keyboard for b in row]
-    verifie("menu principal 7 entrees (Rapports inclus)", len(boutons) == 7, str(boutons))
+    verifie("menu principal 10 entrees (Rapports et agents inclus)", len(boutons) == 10, str(boutons))
     verifie("Rapports present pour l'admin", "rep:demander" in boutons, str(boutons))
+    verifie("agents presents pour l'admin",
+            {"ag:rang", "ag:zones", "reset:demander"} <= set(boutons), str(boutons))
     kb = ui.menu_principal("MILLION", admin=False)
     verifie("Rapports absent pour un vendeur",
             "rep:demander" not in [b.callback_data for row in kb.inline_keyboard for b in row])

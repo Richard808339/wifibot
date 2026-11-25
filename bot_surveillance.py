@@ -26,6 +26,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import config
 import auth
 import agents_sante
+import agent_api
 import core
 import evts
 import incidents
@@ -76,6 +77,76 @@ def surv_admin(update: Update) -> bool:
         return auth.est_admin(config.DB_CLIENT, update.effective_chat.id)
     except Exception:
         return False
+
+
+def preparer_reset(client: str, chat: int) -> tuple[bool, str, int | None]:
+    """Prepare une reinitialisation : cree la demande, ne touche a RIEN.
+
+    La fonction verifie seulement que le client existe et pose une ligne `approbations`
+    en attente. Aucun mot de passe n'est lu, ecrit ou choisi ici : l'appel a l'API
+    n'arrive qu'apres le ✅ d'un administrateur.
+    """
+    nom = core.normaliser(client, 24)
+    if not nom or not core.client_wifi(config.DB_CLIENT, nom):
+        return False, ("Client inconnu : envoie le nom exact du Wi-Fi "
+                       "(ex. WIFI_ALINO_0704963142)."), None
+    for a in core.approbations(config.DB_CLIENT):
+        if a.get("action") == "REINITIALISER_CLIENT" and a.get("cible") == nom:
+            return True, (f"⏳ Demande #{a['id']} déjà en attente : valide-la dans "
+                          "⏳ Validations."), a["id"]
+    ident = core.creer_approbation(
+        config.DB_CLIENT, "REINITIALISER_CLIENT", nom,
+        f"Réinitialisation du mot de passe de {nom} : lien à usage unique de 15 minutes. "
+        f"Aucun mot de passe affiché ni choisi. Demandé par le chat {chat}.",
+        f"chat:{chat}")
+    return True, (f"⏳ Demande #{ident} créée. Rien n'est modifié avant ton ✅ dans "
+                  "⏳ Validations : le lien s'affichera à ce moment-là."), ident
+
+
+def decision_autorisee(ligne: dict | None, admin: bool) -> bool:
+    """Une réinitialisation ne se valide que par un administrateur connecté."""
+    if not ligne:
+        return True     # ligne introuvable : decider_approbation refusera de toute facon
+    return admin or (ligne.get("action") != "REINITIALISER_CLIENT")
+
+
+def texte_rang(donnees: dict) -> str:
+    """Classement lisible : ce que l'agent rang a recu, rien de plus."""
+    clients = donnees.get("classement_clients") or []
+    vendeurs = donnees.get("classement_vendeurs") or []
+    lignes = ["🏆 <b>Classement par ventes</b>", ""]
+    if clients:
+        lignes.append("<b>Clients</b>")
+        for c in clients[:10]:
+            lignes.append(f"{int(c.get('rang') or 0)}. "
+                          f"{html_echap(c.get('client') or c.get('client_wifi') or '')} — "
+                          f"{float(c.get('vendu') or 0):,.0f} F · "
+                          f"{int(c.get('tickets') or 0)} ticket(s)")
+    else:
+        lignes.append("Aucun client dans le périmètre du jeton.")
+    if vendeurs:
+        lignes += ["", "<b>Vendeurs</b>"]
+        for v in vendeurs[:10]:
+            lignes.append(f"{int(v.get('rang') or 0)}. {html_echap(v.get('vendeur') or '')} "
+                          f"({html_echap(v.get('client_wifi') or '')}) — "
+                          f"{float(v.get('vendu') or 0):,.0f} F")
+    return "\n".join(lignes)
+
+
+def texte_zones(donnees: dict) -> str:
+    """Clients regroupes par zone, tels que l'agent zones les a recus."""
+    zones = donnees.get("zones") or {}
+    if not zones:
+        return "🗺 Aucun client dans le périmètre du jeton."
+    lignes = ["🗺 <b>Clients par zone</b>", ""]
+    for zone in sorted(zones):
+        clients = zones[zone] or []
+        lignes.append(f"<b>{html_echap(zone)}</b> — {len(clients)} client(s)")
+        for c in clients:
+            lignes.append(f"    {html_echap(c.get('client') or c.get('client_wifi') or '')}"
+                          f" · {int(c.get('vendeurs') or 0)} vendeur(s)"
+                          f" · {html_echap(c.get('telephone') or '—')}")
+    return "\n".join(lignes)
 
 
 def _client():
@@ -129,6 +200,11 @@ LIBELLES = {
     "VERSEMENT": "💵 Versement",
     "APPROUVE_RELANCER_AGENT": "✅ Relance validée",
     "APPROUVE_CONTACTER_VENDEUR": "✅ Message validé",
+    "DEMANDE_REINIT": "🔑 Réinitialisation demandée",
+    "REINIT_APPROUVEE": "✅ Lien de réinitialisation créé",
+    "REINIT_REFUSEE": "✕ Réinitialisation refusée",
+    "APPROUVE_REINITIALISER_CLIENT": "✅ Réinitialisation validée",
+    "REFUSE_REINITIALISER_CLIENT": "✕ Réinitialisation refusée",
 }
 
 
@@ -427,6 +503,49 @@ async def cmd_bots(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(texte_bots(bots), reply_markup=clavier_bots(bots), parse_mode="HTML")
 
 
+async def cmd_rang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/rang : classement clients/vendeurs, lu par l'API avec le jeton d'agent."""
+    if not surv_admin(update):
+        return await update.message.reply_text("⛔ Accès réservé à l'administrateur connecté.")
+    try:
+        donnees = await asyncio.to_thread(agent_api.rang)
+    except agent_api.ErreurAgent as exc:
+        return await update.message.reply_text(f"⚠️ {exc}")
+    await update.message.reply_text(texte_rang(donnees), parse_mode="HTML",
+                                    reply_markup=KB([[B("🔄 Rafraîchir", "ag:rang")]]))
+
+
+async def cmd_zones(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/zones : clients regroupes par zone, lus par l'API avec le jeton d'agent."""
+    if not surv_admin(update):
+        return await update.message.reply_text("⛔ Accès réservé à l'administrateur connecté.")
+    try:
+        donnees = await asyncio.to_thread(agent_api.zones)
+    except agent_api.ErreurAgent as exc:
+        return await update.message.reply_text(f"⚠️ {exc}")
+    await update.message.reply_text(texte_zones(donnees), parse_mode="HTML",
+                                    reply_markup=KB([[B("🔄 Rafraîchir", "ag:zones")]]))
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/reset <client> : CREE une demande. Le lien n'existe qu'apres un ✅ humain."""
+    if not surv_admin(update):
+        return await update.message.reply_text("⛔ Accès réservé à l'administrateur connecté.")
+    args = list(context.args or [])
+    if not args:
+        return await update.message.reply_text(
+            "🔑 <b>Réinitialiser un client</b>\n\n"
+            "/reset &lt;NOM_DU_WIFI&gt;\n\n"
+            "La demande part en validation : le lien (15 minutes, usage unique) n'est créé "
+            "qu'après ton ✅. Aucun mot de passe n'est affiché ni choisi par le bot.",
+            parse_mode="HTML")
+    ok, message, ident = await asyncio.to_thread(preparer_reset, " ".join(args),
+                                                 update.effective_chat.id)
+    clavier = KB([[B("⏳ Validations", "ap:list")]]) if ok else None
+    await update.message.reply_text(("✅ " if ok else "⚠️ ") + message,
+                                    reply_markup=clavier, parse_mode="HTML")
+
+
 async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     await q.answer()
@@ -436,9 +555,10 @@ async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if data == "auth:login":
         ETATS_F[update.effective_chat.id] = {"action": "login", "data": {}}
         return await ecran(update, ui.texte_login(), ui.kb_login())
-    if not adm and (data == "v:new" or data.startswith("f:")):
-        return await ecran(update, "🔐 La gestion des vendeurs est réservée à l'administrateur.",
-                           ui.menu_principal(config.BOT_LABEL, False))
+    if not adm and (data in ("v:new", "v:list") or data.startswith("f:")
+                    or data.startswith("v:card:")):
+        return await ecran(update, "🔐 La liste et les fiches vendeurs sont réservées à "
+                                   "l'administrateur.", ui.menu_principal(config.BOT_LABEL, False))
     bots = monitor.bots()
 
     if data.startswith("inc:voir:"):
@@ -607,6 +727,32 @@ async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                          reply_markup=clavier_bots(monitor.bots()),
                                          parse_mode="HTML")
 
+    if data in ("ag:rang", "ag:zones"):
+        if not adm:
+            return await q.edit_message_text(
+                "⛔ Accès réservé à l'administrateur connecté.",
+                reply_markup=KB([[B("⬅️ Retour", "refresh")]]))
+        try:
+            donnees = await asyncio.to_thread(
+                agent_api.rang if data == "ag:rang" else agent_api.zones)
+        except agent_api.ErreurAgent as exc:
+            return await q.edit_message_text(f"⚠️ {exc}",
+                                             reply_markup=KB([[B("⬅️ Retour", "refresh")]]))
+        texte = texte_rang(donnees) if data == "ag:rang" else texte_zones(donnees)
+        return await q.edit_message_text(texte, parse_mode="HTML",
+                                         reply_markup=KB([[B("⬅️ Retour", "refresh")]]))
+
+    if data == "reset:demander":
+        if not adm:
+            return await q.edit_message_text(
+                "⛔ Accès réservé à l'administrateur connecté.",
+                reply_markup=KB([[B("⬅️ Retour", "refresh")]]))
+        ETATS_F[update.effective_chat.id] = {"action": "reset_client", "data": {}}
+        return await q.edit_message_text(
+            "🔑 Envoie le nom exact du Wi-Fi du client (ex. WIFI_ALINO_0704963142).\n\n"
+            "Rien ne sera modifié avant ton ✅ dans ⏳ Validations.",
+            reply_markup=KB([[B("⬅️ Annuler", "refresh")]]))
+
     if data == "ap:list":
         liste = core.approbations(config.DB_CLIENT)
         return await q.edit_message_text(ui.texte_approbations(liste),
@@ -616,6 +762,13 @@ async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _, decision, identifiant = data.split(":", 2)
         valider = decision == "ok"
         chat = update.effective_chat.id
+        # QUI decide : une reinitialisation exige un administrateur connecte, meme si le
+        # bouton est visible dans un chat abonne.
+        demandee = await asyncio.to_thread(core.approbation, config.DB_CLIENT, int(identifiant))
+        if not decision_autorisee(demandee, adm):
+            return await q.edit_message_text(
+                "⛔ Une réinitialisation ne se valide que par un administrateur connecté.",
+                reply_markup=KB([[B("⏳ Validations", "ap:list")]]))
         ok, message, ligne = core.decider_approbation(config.DB_CLIENT, int(identifiant), valider, chat)
         suite = ""
         if ok and valider and ligne:
@@ -654,9 +807,20 @@ async def on_bouton(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 applique = envoyes > 0
                 detail = (f"Message transmis à {envoyes} chat(s)." if applique else
                           "Aucun chat rattaché à ce vendeur : message non transmis.")
+            elif ligne.get("action") == "REINITIALISER_CLIENT":
+                # L'appel d'API n'arrive qu'ICI, apres le ✅ : le lien est cree maintenant,
+                # jamais au clic du bouton de demande.
+                applique, detail = await asyncio.to_thread(
+                    agent_api.appliquer_reinitialisation, ligne)
             else:
                 applique, detail = core.appliquer_approbation(config.DB_CLIENT, ligne)
             suite = f"\n{'✅' if applique else '⚠️'} {detail}"
+            if ligne.get("action") == "REINITIALISER_CLIENT" and applique:
+                # message separe : le lien reste copiable meme quand la liste se rafraichit
+                try:
+                    await context.bot.send_message(chat, f"🔑 {detail}")
+                except Exception:
+                    pass
             if applique:
                 monitor.ajouter_evenement(config.BOT_ID, f"APPROUVE_{ligne['action']}",
                                           ligne.get("cible") or "", 0, f"par {chat}")
@@ -767,6 +931,17 @@ async def on_texte(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ok, msg = core.lier_client(config.DB_CLIENT, int(chiffres), vendeur)
         return await ecran(update, ("✅ " if ok else "⚠️ ") + msg,
                            ui.menu_principal(config.BOT_LABEL, True))
+    if etat.get("action") == "reset_client":
+        chat = update.effective_chat.id
+        ETATS_F.pop(chat, None)
+        # defense en profondeur : l'etat n'est pose que par un bouton admin, mais un
+        # droits retire en cours de saisie ne doit pas laisser passer la demande.
+        if not surv_admin(update):
+            return await ecran(update, "⛔ Accès réservé à l'administrateur connecté.",
+                               ui.menu_principal(config.BOT_LABEL, False))
+        ok, message, ident = await asyncio.to_thread(preparer_reset, texte, chat)
+        return await ecran(update, ("✅ " if ok else "⚠️ ") + message,
+                           KB([[B("⏳ Validations", "ap:list")], [B("⬅️ Menu", "refresh")]]))
     if etat.get("action") == "form":
         return await FORM.saisie(update, texte)
     # saisie attendue par un ecran delegue (quantite, montant, tarif, formulaire...)
@@ -1000,6 +1175,9 @@ def main() -> None:
         app.add_handler(CommandHandler("bots", cmd_bots))
         app.add_handler(CommandHandler("admin", cmd_admin))
         app.add_handler(CommandHandler("cle", cmd_cle))
+        app.add_handler(CommandHandler("rang", cmd_rang))
+        app.add_handler(CommandHandler("zones", cmd_zones))
+        app.add_handler(CommandHandler("reset", cmd_reset))
         app.add_handler(CallbackQueryHandler(on_bouton))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_texte))
         app.add_error_handler(erreur_handler)

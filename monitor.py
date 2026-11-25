@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 import config
 import journal
+import verrou
 
 DB = config.DB_MONITOR
 
@@ -170,7 +171,7 @@ def incidents_fermer_absents(cles_actives: list[str], delai: float = 180,
             if cles_actives:
                 marques = ",".join("?" * len(cles_actives))
                 cur = conn.execute(
-                    "UPDATE incidents SET statut = 'ferme', ferme_ts = ? "
+                    "UPDATE incidents SET statut = 'ferme', ferme_ts = ? "  # nosec B608
                     f"WHERE statut = 'ouvert' AND derniere_ts < ? AND cle NOT IN ({marques})",
                     (now, now - delai, *cles_actives))
             else:
@@ -537,10 +538,16 @@ td,th{{border:1px solid #ccc;padding:.4rem .8rem}}</style>
 def main() -> None:
     journal.configurer("monitor")      # sans cela, une panne du service ne laisse aucune trace
     init_db()
-    serveur = ThreadingHTTPServer((config.BIND, config.PORT), Handler)
-    logging.getLogger("wifi.monitor").info(
-        "service de surveillance en écoute sur http://%s:%s/", config.BIND, config.PORT)
-    serveur.serve_forever()
+    # Une seule instance : deux moniteurs ecouteraient le meme port (SO_REUSEADDR le
+    # permet sous Windows) et ecriraient dans la meme base en concurrence.
+    cadenas = verrou.prendre_verrou(config.BASE / "monitor.lock")
+    try:
+        serveur = ThreadingHTTPServer((config.BIND, config.PORT), Handler)
+        logging.getLogger("wifi.monitor").info(
+            "service de surveillance en écoute sur http://%s:%s/", config.BIND, config.PORT)
+        serveur.serve_forever()
+    finally:
+        verrou.liberer(cadenas)
 
 
 if __name__ == "__main__":

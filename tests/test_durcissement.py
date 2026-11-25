@@ -73,6 +73,12 @@ def main() -> None:
             and "BOT_TOKEN" not in manifeste.text,
             f"{manifeste.status_code} start_url={contenu.get('start_url')}")
 
+    print("== un seul exemplaire par brique ==")
+    for script in ("monitor.py", "orchestrateur.py", "portail.py",
+                   "bot_client.py", "bot_surveillance.py"):
+        texte = (RACINE / script).read_text(encoding="utf-8")
+        verifie(f"{script} prend un verrou d'instance", "prendre_verrou" in texte, script)
+
     print("== jeton d'API ==")
     verifie("sans jeton : 401", client.get("/api/etat").status_code == 401,
             str(client.get("/api/etat").status_code))
@@ -94,6 +100,8 @@ def main() -> None:
     lock = RACINE / "requirements.lock"
     verifie("requirements.lock present et non vide",
             lock.exists() and len(lock.read_text(encoding="utf-8").strip()) > 20, "lock")
+    verifie("le lock porte des hachages sha256",
+            lock.exists() and "--hash=sha256:" in lock.read_text(encoding="utf-8"), "hash")
     sbom = RACINE / "sbom.json"
     verifie("sbom.json present", sbom.exists(), "sbom")
     if sbom.exists():

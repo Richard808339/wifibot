@@ -17,6 +17,7 @@ import agents_sante
 import config
 import journal as journal_mod
 import monitor
+import verrou
 
 journal_mod.configurer("orchestrateur")
 log = logging.getLogger("wifi.orchestrateur")
@@ -33,7 +34,7 @@ SURVEILLES = {
 }
 SEUIL_MORT = 300        # 5 min sans battement = considere mort
 DELAI_RELANCE = 300     # pas plus d'une relance toutes les 5 min par agent
-GRACE_DEMARRAGE = 120   # au demarrage a froid, un agent n'a pas encore battu
+GRACE_DEMARRAGE = config.GRACE_DEMARRAGE   # 120 s : au demarrage a froid, un agent n'a pas encore battu
 DEMARRE_A = time.time()
 
 
@@ -144,14 +145,20 @@ def tour() -> None:
 
 
 def main() -> None:
-    log.info("agent orchestrateur demarre (service %s)", config.MONITOR_URL)
-    while True:
-        try:
-            tour()
-        except Exception as exc:
-            log.exception("tour d'orchestration en echec : %s", exc)
-            agents_sante.battre(AGENT[0], AGENT[1], "erreur", str(exc)[:120])
-        time.sleep(60)
+    # Un seul orchestrateur : deux copies relanceraient les memes briques et enverraient
+    # les memes alertes en double.
+    cadenas = verrou.prendre_verrou(config.BASE / "orchestrateur.lock")
+    try:
+        log.info("agent orchestrateur demarre (service %s)", config.MONITOR_URL)
+        while True:
+            try:
+                tour()
+            except Exception as exc:
+                log.exception("tour d'orchestration en echec : %s", exc)
+                agents_sante.battre(AGENT[0], AGENT[1], "erreur", str(exc)[:120])
+            time.sleep(60)
+    finally:
+        verrou.liberer(cadenas)
 
 
 if __name__ == "__main__":

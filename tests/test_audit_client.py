@@ -81,7 +81,7 @@ def main() -> None:
     avant_tables = {}
     conn = core.connect(DB)
     for table in ("clients_wifi", "vendeurs", "tickets", "comptes_client"):
-        avant_tables[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        avant_tables[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # nosec B608
     conn.close()
 
     rapport = audit_client.auditer_pages(portail, DB)
@@ -95,7 +95,7 @@ def main() -> None:
     print("== lecture seule : rien n'a bougé ==")
     verifie("fichier de base inchangé", empreinte(DB) == avant_db, "")
     conn = core.connect(DB)
-    apres_tables = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in avant_tables}
+    apres_tables = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in avant_tables}  # nosec B608
     conn.close()
     verifie("aucune ligne ajoutée ni supprimée", apres_tables == avant_tables,
             f"{avant_tables} → {apres_tables}")

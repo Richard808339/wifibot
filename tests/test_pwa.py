@@ -70,7 +70,8 @@ def main() -> None:
             "application/manifest+json" in r.headers.get("content-type", ""),
             r.headers.get("content-type", ""))
     m = r.json()
-    verifie("nom et nom court", m.get("name") and m.get("short_name") == "WifiBot", str(m.get("name")))
+    verifie("nom et nom court", m.get("name") == portail.APP_CLIENT
+            and m.get("short_name") == portail.APP_CLIENT, str(m.get("name")))
     verifie("lancement en application (standalone)", m.get("display") == "standalone", "")
     verifie("accueil par defaut", m.get("start_url") == "/", str(m.get("start_url")))
     tailles = {i.get("sizes") for i in m.get("icons", [])}

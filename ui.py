@@ -29,6 +29,8 @@ def menu_principal(bot_label: str = "", admin: bool = True) -> KB:
         [B("👤 Vendeurs", "v:menu"), B("🎟 Tickets", "t:menu")],
         [B("💰 Coûts des tickets", "c:menu"), B("🧾 Versements", "p:menu")],
         [B("📈 Bilan", "b:menu"), B("🩺 Statut du bot", "s:status")],
+        [B("🏆 Rang", "ag:rang"), B("🗺 Zones", "ag:zones")],
+        [B("🔑 Réinitialiser un client", "reset:demander")],
         [B("📄 Rapports", "rep:demander")],
     ])
 

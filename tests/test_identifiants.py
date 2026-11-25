@@ -114,7 +114,7 @@ def main() -> None:
     code = core.code_service("MILLION_WIFI", "SOUBRE")
     verifie("10 caracteres", len(code) == 10, code)
     verifie("pas le sha1 public d'avant",
-            code != hashlib.sha1(b"MILLION_WIFI|SOUBRE").hexdigest()[:8].upper())
+            code != hashlib.sha1(b"MILLION_WIFI|SOUBRE").hexdigest()[:8].upper())  # nosec B324
     verifie("stable", code == core.code_service("million wifi", "soubré"))
     verifie("deux zones, deux codes", code != core.code_service("MILLION_WIFI", "ABIDJAN"))
 

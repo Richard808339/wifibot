@@ -178,6 +178,11 @@ def init_db(db_path: Path | str) -> None:
             action TEXT, cible TEXT, detail TEXT, payload TEXT,
             statut TEXT DEFAULT 'en_attente', notifie INTEGER DEFAULT 0,
             decide_le TEXT, decide_par INTEGER)""")
+        # `applique_le` : une approbation validee ne produit qu'UNE execution. Sans cette
+        # marque, un identifiant d'approbation rejoue creerait un second lien de reset.
+        colonnes_appro = {r["name"] for r in conn.execute("PRAGMA table_info(approbations)")}
+        if "applique_le" not in colonnes_appro:
+            conn.execute("ALTER TABLE approbations ADD COLUMN applique_le TEXT DEFAULT ''")
         conn.execute("""CREATE TABLE IF NOT EXISTS envois (
             id INTEGER PRIMARY KEY AUTOINCREMENT, vendeur TEXT, type TEXT,
             cree_le TEXT, ts INTEGER, envoye_le TEXT DEFAULT '', tentatives INTEGER DEFAULT 0,
@@ -229,10 +234,41 @@ def init_db(db_path: Path | str) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS comptes_client (
             nom_wifi TEXT PRIMARY KEY, empreinte TEXT, mdp_chiffre TEXT,
             maj_le TEXT, par TEXT DEFAULT '')""")
+        # etiquette de session : regeneree a chaque mot de passe (creation, changement,
+        # regeneration admin). Le cookie client la porte ; une valeur differente en base
+        # invalide la session ouverte, ce qui rend une reinitialisation effective tout de suite.
+        colonnes_client = {r["name"] for r in conn.execute("PRAGMA table_info(comptes_client)")}
+        if "session_tag" not in colonnes_client:
+            conn.execute("ALTER TABLE comptes_client ADD COLUMN session_tag TEXT DEFAULT ''")
+        # demandes de reinitialisation du mot de passe client : le client DEMANDE, un
+        # operateur approuve, un jeton a usage unique (15 min) laisse le client choisir
+        # son nouveau mot de passe. Aucun privilege administrateur cote navigateur client.
+        conn.execute("""CREATE TABLE IF NOT EXISTS demandes_reinit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nom_wifi TEXT NOT NULL, demande_le TEXT DEFAULT '', demande_ts INTEGER DEFAULT 0,
+            ip TEXT DEFAULT '', statut TEXT DEFAULT 'en_attente',
+            jeton_hash TEXT DEFAULT '', expire_ts INTEGER DEFAULT 0,
+            traite_le TEXT DEFAULT '', traite_par TEXT DEFAULT '')""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reinit_wifi "
+                     "ON demandes_reinit(nom_wifi, statut)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reinit_jeton "
+                     "ON demandes_reinit(jeton_hash)")
+        # tentatives de connexion par COMPTE client : le limiteur par IP ne protege pas un
+        # compte attaque depuis plusieurs adresses. Cinq echecs bloquent le compte 15 min.
+        conn.execute("""CREATE TABLE IF NOT EXISTS tentatives_client (
+            nom_wifi TEXT PRIMARY KEY, echecs INTEGER DEFAULT 0,
+            maj_ts INTEGER DEFAULT 0, bloque_jusqua INTEGER DEFAULT 0)""")
         # jetons d'API nommes : empreinte PBKDF2, echeance, revocation par suppression
         conn.execute("""CREATE TABLE IF NOT EXISTS jetons_api (
             nom TEXT PRIMARY KEY, empreinte TEXT, expire_ts INTEGER DEFAULT 0,
             cree_le TEXT, par TEXT DEFAULT '')""")
+        # perimetre et droits d'un jeton : un agent ne recoit que SON perimetre et que les
+        # droits listes. Vide = jeton historique : lecture seule, tous les clients.
+        colonnes_jetons = {r["name"] for r in conn.execute("PRAGMA table_info(jetons_api)")}
+        for manquante, definition in (("portee", "TEXT DEFAULT ''"),
+                                      ("droits", "TEXT DEFAULT ''")):
+            if manquante not in colonnes_jetons:
+                conn.execute(f"ALTER TABLE jetons_api ADD COLUMN {manquante} {definition}")
         conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, vendeur TEXT, code TEXT, ip TEXT,
             debut_ts INTEGER, debut_txt TEXT, fin_ts INTEGER, fin_txt TEXT)""")
@@ -267,12 +303,12 @@ def init_db(db_path: Path | str) -> None:
     # reprise des anciennes lignes (date_heure texte -> epoch)
     for table in ("tickets", "historique"):
         try:
-            lignes = conn.execute(f"SELECT id, date_heure FROM {table} WHERE ts IS NULL").fetchall()
+            lignes = conn.execute(f"SELECT id, date_heure FROM {table} WHERE ts IS NULL").fetchall()  # nosec B608
         except sqlite3.OperationalError:
             lignes = []
         for ident, quand in lignes:
             try:
-                conn.execute(f"UPDATE {table} SET ts = ? WHERE id = ?",
+                conn.execute(f"UPDATE {table} SET ts = ? WHERE id = ?",  # nosec B608
                              (int(datetime.strptime(quand, "%d/%m/%Y a %H:%M").timestamp()), ident))
             except (TypeError, ValueError):
                 pass
@@ -489,10 +525,10 @@ def maj_vendeur(db_path, nom: str, champs: dict) -> tuple[bool, str]:
                     v = normaliser_civilite(v)
                 elif champ == "email":
                     v = v.lower()
-                conn.execute(f"UPDATE vendeurs SET {champ} = ? WHERE nom = ?", (v, nom))
+                conn.execute(f"UPDATE vendeurs SET {champ} = ? WHERE nom = ?", (v, nom))  # nosec B608
             if nouveau_nom != nom:      # renommage : on propage aux tables liees
                 for table in ("soldes", "stock_tickets", "tickets", "historique"):
-                    conn.execute(f"UPDATE {table} SET vendeur = ? WHERE vendeur = ?", (nouveau_nom, nom))
+                    conn.execute(f"UPDATE {table} SET vendeur = ? WHERE vendeur = ?", (nouveau_nom, nom))  # nosec B608
         if champs.keys() & {"mot_de_passe", "tablette"}:   # identifiants modifies
             demander_envoi(db_path, nouveau_nom)
         return True, f"Fiche {nouveau_nom} mise a jour."
@@ -556,7 +592,7 @@ def zones(db_path) -> list[dict]:
         conn = connect(db_path)
         try:
             nb, montant = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t "
+                "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t "  # nosec B608
                 "JOIN vendeurs v ON v.nom = t.vendeur "
                 "WHERE v.actif = 1 AND v.zone = ? AND t.ts >= ? AND " + EST_VENTE,
                 (ligne["zone"], jour)).fetchone()
@@ -1248,6 +1284,17 @@ def approbations(db_path, statut: str = "en_attente", notifiees: bool | None = N
         conn.close()
 
 
+def approbation(db_path, ident: int) -> dict | None:
+    """Une demande precise, quel que soit son statut (pour autoriser QUI decide)."""
+    conn = connect(db_path)
+    try:
+        ligne = conn.execute("SELECT * FROM approbations WHERE id = ?",
+                             (int(ident),)).fetchone()
+        return dict(ligne) if ligne else None
+    finally:
+        conn.close()
+
+
 def marquer_notifiee(db_path, ident: int) -> None:
     conn = connect(db_path)
     try:
@@ -1420,6 +1467,10 @@ def appliquer_approbation(db_path, ligne: dict) -> tuple[bool, str]:
             return modifier_tarif(db_path, int(coupure), float(prix))
         except (ValueError, TypeError):
             return False, "Payload de tarif illisible."
+    if action == "REINITIALISER_CLIENT":
+        # l'appel HTTP appartient au bot de surveillance (agent_api) : core ne parle pas
+        # au portail. Une validation qui arriverait ici ne doit pas se croire appliquee.
+        return False, "Action d'API : appliquée par le bot de surveillance."
     return False, f"Action inconnue : {action}"
 
 
@@ -1973,10 +2024,10 @@ def totaux_fenetre(db_path, jours: int, vendeurs: list[str] | None = None) -> di
     conn = connect(db_path)
     try:
         vendu, tickets = conn.execute(
-            "SELECT COALESCE(SUM(t.coupure), 0), COUNT(*) FROM tickets t "
+            "SELECT COALESCE(SUM(t.coupure), 0), COUNT(*) FROM tickets t "  # nosec B608
             "WHERE t.ts >= ? AND " + EST_VENTE + filtre_t, (depuis, *noms)).fetchone()
         avance = conn.execute(
-            "SELECT COALESCE(SUM(montant), 0) FROM historique "
+            "SELECT COALESCE(SUM(montant), 0) FROM historique "  # nosec B608
             "WHERE type_action = 'VERSER' AND ts >= ?" + filtre_h, (depuis, *noms)).fetchone()[0]
     finally:
         conn.close()
@@ -2096,7 +2147,7 @@ def _ventes_periodes_noms(db_path, noms: list[str], bornes: dict[str, int]) -> d
         resultat = {}
         for periode, depuis in bornes.items():
             nb, montant = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t "
+                "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t "  # nosec B608
                 f"WHERE t.vendeur IN ({marques}) AND t.ts >= ? AND " + EST_VENTE,
                 (*noms, depuis)).fetchone()
             resultat[periode] = {"tickets": int(nb), "montant": float(montant)}
@@ -2244,7 +2295,7 @@ def ventes_periodes(db_path, vendeur: str) -> dict[str, dict]:
         resultat = {}
         for nom, depuis in bornes_periodes().items():
             nb, montant = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t "
+                "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t "  # nosec B608
                 "WHERE t.vendeur = ? AND t.ts >= ? AND " + EST_VENTE,
                 (vendeur, depuis)).fetchone()
             resultat[nom] = {"tickets": int(nb), "montant": float(montant)}
@@ -2284,17 +2335,39 @@ def definir_mot_de_passe_client(db_path, nom_wifi: str, mot_de_passe: str,
     mdp = (mot_de_passe or "").strip()
     if len(mdp) < 8:
         return False, "Mot de passe trop court (8 caractères minimum)."
+    # une etiquette neuve a chaque mot de passe : toute session deja ouverte pour ce
+    # client devient invalide (cookie signe mais etiquette perimee).
+    etiquette = secrets.token_hex(8)
     conn = connect(db_path)
     try:
         with conn:
-            conn.execute("INSERT INTO comptes_client (nom_wifi, empreinte, mdp_chiffre, maj_le, par) "
-                         "VALUES (?, ?, ?, ?, ?) ON CONFLICT(nom_wifi) DO UPDATE SET "
+            conn.execute("INSERT INTO comptes_client (nom_wifi, empreinte, mdp_chiffre, maj_le, "
+                         "par, session_tag) VALUES (?, ?, ?, ?, ?, ?) "
+                         "ON CONFLICT(nom_wifi) DO UPDATE SET "
                          "empreinte = excluded.empreinte, mdp_chiffre = excluded.mdp_chiffre, "
-                         "maj_le = excluded.maj_le, par = excluded.par",
-                         (nom, auth.hacher(mdp), chiffrer(mdp), _now(), (par or "")[:40]))
+                         "maj_le = excluded.maj_le, par = excluded.par, "
+                         "session_tag = excluded.session_tag",
+                         (nom, auth.hacher(mdp), chiffrer(mdp), _now(), (par or "")[:40],
+                          etiquette))
     finally:
         conn.close()
     return True, f"Mot de passe du client {nom} enregistré."
+
+
+def tag_session_client(db_path, nom_wifi: str) -> str:
+    """Etiquette de session courante du compte client ('' si aucun compte).
+
+    Le cookie client porte cette valeur. Toute ecriture de mot de passe en tire une
+    nouvelle : comparer les deux suffit a couper une session ouverte, sans stocker de
+    session cote serveur.
+    """
+    conn = connect(db_path)
+    try:
+        ligne = conn.execute("SELECT session_tag FROM comptes_client WHERE nom_wifi = ?",
+                             (normaliser(nom_wifi, 24),)).fetchone()
+        return (ligne["session_tag"] or "") if ligne else ""
+    finally:
+        conn.close()
 
 
 def verifier_mot_de_passe_client(db_path, nom_wifi: str, mot_de_passe: str) -> bool:
@@ -2306,6 +2379,69 @@ def verifier_mot_de_passe_client(db_path, nom_wifi: str, mot_de_passe: str) -> b
     finally:
         conn.close()
     return bool(ligne and auth.verifier((mot_de_passe or ""), ligne["empreinte"]))
+
+
+MAX_ECHECS_COMPTE = 5
+BLOCAGE_COMPTE = 900          # 15 minutes
+
+
+def blocage_compte_client(db_path, nom_wifi: str) -> int:
+    """Secondes de blocage restantes pour CE compte (0 = pas bloqué).
+
+    Le limiteur par IP ne protège pas un compte attaqué depuis plusieurs adresses :
+    ce compteur est par compte, persistant, et ne dépend d'aucun cookie.
+    """
+    conn = connect(db_path)
+    try:
+        ligne = conn.execute("SELECT bloque_jusqua FROM tentatives_client WHERE nom_wifi = ?",
+                             (normaliser(nom_wifi, 24),)).fetchone()
+    finally:
+        conn.close()
+    return max(0, int(ligne["bloque_jusqua"] or 0) - int(time.time())) if ligne else 0
+
+
+def echec_connexion_client(db_path, nom_wifi: str) -> tuple[int, int]:
+    """Enregistre un échec de connexion client : (essais restants, secondes de blocage).
+
+    Cinq échecs dans la fenêtre bloquent le compte 15 minutes. Passé ce délai, le
+    compteur repart de zéro au premier échec suivant.
+    """
+    nom = normaliser(nom_wifi, 24)
+    maintenant = int(time.time())
+    conn = connect(db_path)
+    try:
+        with conn:
+            ligne = conn.execute("SELECT echecs, maj_ts, bloque_jusqua FROM tentatives_client "
+                                 "WHERE nom_wifi = ?", (nom,)).fetchone()
+            if ligne and int(ligne["bloque_jusqua"] or 0) > maintenant:
+                return 0, int(ligne["bloque_jusqua"]) - maintenant
+            echecs = int(ligne["echecs"] or 0) if ligne else 0
+            if ligne and maintenant - int(ligne["maj_ts"] or 0) > BLOCAGE_COMPTE:
+                echecs = 0                       # échecs trop anciens : fenêtre expirée
+            echecs += 1
+            blocage = BLOCAGE_COMPTE if echecs >= MAX_ECHECS_COMPTE else 0
+            conn.execute(
+                "INSERT INTO tentatives_client (nom_wifi, echecs, maj_ts, bloque_jusqua) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(nom_wifi) DO UPDATE SET "
+                "echecs = excluded.echecs, maj_ts = excluded.maj_ts, "
+                "bloque_jusqua = excluded.bloque_jusqua",
+                (nom, echecs, maintenant, maintenant + blocage))
+            if blocage:
+                return 0, blocage
+            return max(0, MAX_ECHECS_COMPTE - echecs), 0
+    finally:
+        conn.close()
+
+
+def reussite_connexion_client(db_path, nom_wifi: str) -> None:
+    """Connexion réussie : le compteur du compte repart de zéro."""
+    conn = connect(db_path)
+    try:
+        with conn:
+            conn.execute("DELETE FROM tentatives_client WHERE nom_wifi = ?",
+                         (normaliser(nom_wifi, 24),))
+    finally:
+        conn.close()
 
 
 def mot_de_passe_wifi(db_path, nom_wifi: str) -> str:
@@ -2427,6 +2563,240 @@ def supprimer_mot_de_passe_client(db_path, nom_wifi: str) -> bool:
             cur = conn.execute("DELETE FROM comptes_client WHERE nom_wifi = ?",
                                (normaliser(nom_wifi, 24),))
         return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ------------------------------- reinitialisation du mot de passe client ---
+# Trois etapes, aucune ne donne de privilege au navigateur du client :
+#   1. le client DEMANDE (une ligne `en_attente`, limitee en frequence) ;
+#   2. l'operateur APPROUVE depuis /comptes : un jeton aleatoire est affiche UNE fois,
+#      seule son empreinte SHA-256 est stockee, validite 15 minutes ;
+#   3. le client ouvre le lien et choisit son nouveau mot de passe ; le jeton est
+#      consomme atomiquement (UPDATE conditionnel) : un lien ne sert qu'une fois.
+# Une demande en attente ne touche a aucun mot de passe : sans approbation, elle ne
+# permet rien. C'est ce qui evite un bouton public qui reprendrait les comptes.
+DUREE_JETON_REINIT = 900          # 15 minutes
+MAX_DEMANDES_HEURE = 3            # par Wi-Fi
+MAX_DEMANDES_IP_HEURE = 5         # par adresse IP
+
+
+def _empreinte_jeton(jeton: str) -> str:
+    """Empreinte stockee du jeton : la base ne contient jamais le lien lui-meme."""
+    return hashlib.sha256((jeton or "").encode("utf-8")).hexdigest()
+
+
+def creer_demande_reinit(db_path, nom_wifi: str, ip: str = "") -> tuple[bool, str, int | None]:
+    """Cree une demande de reinitialisation (ou rend celle deja en attente).
+
+    Ne modifie jamais le mot de passe. Limite par Wi-Fi et par IP : un script ne peut
+    ni inonder la file de l'operateur ni marteler un compte.
+    """
+    nom = normaliser(nom_wifi, 24)
+    if not nom or not client_wifi(db_path, nom):
+        return False, "Client inconnu.", None
+    maintenant = int(time.time())
+    conn = connect(db_path)
+    try:
+        with conn:
+            attente = conn.execute(
+                "SELECT id FROM demandes_reinit WHERE nom_wifi = ? AND statut = 'en_attente' "
+                "ORDER BY id DESC LIMIT 1", (nom,)).fetchone()
+            if attente:
+                return True, "Une demande est déjà en attente pour ce service.", attente["id"]
+            recentes = conn.execute(
+                "SELECT COUNT(*) FROM demandes_reinit WHERE nom_wifi = ? AND demande_ts > ?",
+                (nom, maintenant - 3600)).fetchone()[0]
+            if recentes >= MAX_DEMANDES_HEURE:
+                return False, ("Trop de demandes pour ce service : réessayez dans une heure."), None
+            if ip:
+                par_ip = conn.execute(
+                    "SELECT COUNT(*) FROM demandes_reinit WHERE ip = ? AND demande_ts > ?",
+                    (ip, maintenant - 3600)).fetchone()[0]
+                if par_ip >= MAX_DEMANDES_IP_HEURE:
+                    return False, ("Trop de demandes depuis cette adresse : réessayez dans "
+                                   "une heure."), None
+            cur = conn.execute(
+                "INSERT INTO demandes_reinit (nom_wifi, demande_le, demande_ts, ip, statut) "
+                "VALUES (?, ?, ?, ?, 'en_attente')",
+                (nom, _now(), maintenant, (ip or "")[:45]))
+            return True, "Demande transmise à l'administrateur.", cur.lastrowid
+    finally:
+        conn.close()
+
+
+def demandes_reinit(db_path, statut: str = "en_attente", limite: int = 50) -> list[dict]:
+    """Demandes de reinitialisation, avec l'identite lisible du client."""
+    conn = connect(db_path)
+    try:
+        return [dict(l) for l in conn.execute(
+            "SELECT d.*, COALESCE(c.nom_client, '') AS nom_client, "
+            "COALESCE(c.prenom_client, '') AS prenom_client, "
+            "COALESCE(c.civilite, '') AS civilite, COALESCE(c.ville, '') AS ville "
+            "FROM demandes_reinit d LEFT JOIN clients_wifi c ON c.nom_wifi = d.nom_wifi "
+            "WHERE d.statut = ? ORDER BY d.id DESC LIMIT ?",
+            (statut, max(1, int(limite))))]
+    finally:
+        conn.close()
+
+
+def approuver_demande_reinit(db_path, identifiant: int, par: str = "admin",
+                             ttl: int = DUREE_JETON_REINIT) -> tuple[bool, str, dict | None]:
+    """Approuve une demande et rend le jeton EN CLAIR une seule fois (jamais en base).
+
+    Un seul lien vivant par client : les jetons non utilises d'une approbation
+    precedente sont annules, pour qu'un ancien lien ne reste pas valable.
+    """
+    jeton = secrets.token_urlsafe(32)
+    expire = int(time.time()) + max(60, int(ttl))
+    conn = connect(db_path)
+    try:
+        with conn:
+            ligne = conn.execute("SELECT nom_wifi, statut FROM demandes_reinit WHERE id = ?",
+                                 (int(identifiant),)).fetchone()
+            if not ligne:
+                return False, "Demande introuvable.", None
+            nom = ligne["nom_wifi"]
+            if ligne["statut"] != "en_attente":
+                return False, "Cette demande a déjà été traitée.", None
+            conn.execute("UPDATE demandes_reinit SET statut = 'annulee' WHERE nom_wifi = ? "
+                         "AND statut = 'approuvee' AND expire_ts > ?",
+                         (nom, int(time.time())))
+            conn.execute("UPDATE demandes_reinit SET statut = 'approuvee', jeton_hash = ?, "
+                         "expire_ts = ?, traite_le = ?, traite_par = ? WHERE id = ?",
+                         (_empreinte_jeton(jeton), expire, _now(), (par or "admin")[:40],
+                          int(identifiant)))
+    finally:
+        conn.close()
+    return True, "Lien de réinitialisation créé.", {
+        "jeton": jeton, "expire_ts": expire, "nom_wifi": nom}
+
+
+def reinitialiser_sous_approbation(db_path, identifiant: int, client: str, ip: str = "",
+                                   par: str = "", ttl: int = DUREE_JETON_REINIT,
+                                   limite_ip: bool = True
+                                   ) -> tuple[bool, str, dict | None]:
+    """Cree un lien de reinitialisation UNIQUEMENT sur une approbation humaine validee.
+
+    L'approbation `REINITIALISER_CLIENT` doit exister, viser CE client, etre `valide` et
+    ne pas avoir deja servi. La consommation (`applique_le`) et la creation du jeton sont
+    dans la MEME transaction : une approbation ne produit qu'un lien, et un identifiant
+    rejoue ne peut pas en fabriquer un second. Aucune autre route ne cree de lien sans un
+    clic humain (le portail le fait depuis /comptes, le bot depuis ✅).
+    `limite_ip=False` pour l'agent du bot : il est deja borne par son jeton et par
+    l'approbation, et toutes ses demandes viennent de la boucle locale (127.0.0.1), ou
+    elles se bloqueraient elles-memes au bout de cinq.
+    """
+    nom = normaliser(client, 24)
+    if not nom or not client_wifi(db_path, nom):
+        return False, "Client inconnu.", None
+    maintenant = int(time.time())
+    jeton = secrets.token_urlsafe(32)
+    expire = maintenant + max(60, int(ttl))
+    conn = connect(db_path)
+    try:
+        with conn:
+            ligne = conn.execute("SELECT * FROM approbations WHERE id = ?",
+                                 (int(identifiant),)).fetchone()
+            if not ligne:
+                return False, "Approbation introuvable.", None
+            if ligne["action"] != "REINITIALISER_CLIENT":
+                return False, "Cette approbation n'autorise pas une réinitialisation.", None
+            if (ligne["cible"] or "") != nom:
+                return False, "Approbation émise pour un autre client.", None
+            if ligne["statut"] != "valide":
+                return False, f"Approbation non validée ({ligne['statut']}).", None
+            if (ligne["applique_le"] or "").strip():
+                return False, "Approbation déjà utilisée.", None
+            recentes = conn.execute(
+                "SELECT COUNT(*) FROM demandes_reinit WHERE nom_wifi = ? AND demande_ts > ?",
+                (nom, maintenant - 3600)).fetchone()[0]
+            if recentes >= MAX_DEMANDES_HEURE:
+                return False, "Trop de demandes pour ce service : réessayez dans une heure.", None
+            if ip and limite_ip:
+                par_ip = conn.execute(
+                    "SELECT COUNT(*) FROM demandes_reinit WHERE ip = ? AND demande_ts > ?",
+                    (ip, maintenant - 3600)).fetchone()[0]
+                if par_ip >= MAX_DEMANDES_IP_HEURE:
+                    return False, ("Trop de demandes depuis cette adresse : réessayez dans "
+                                   "une heure."), None
+            cur = conn.execute("UPDATE approbations SET applique_le = ? WHERE id = ? "
+                               "AND statut = 'valide' AND COALESCE(applique_le, '') = ''",
+                               (_now(), int(identifiant)))
+            if cur.rowcount != 1:
+                return False, "Approbation déjà utilisée.", None
+            conn.execute("UPDATE demandes_reinit SET statut = 'annulee' WHERE nom_wifi = ? "
+                         "AND statut = 'approuvee' AND expire_ts > ?", (nom, maintenant))
+            cur = conn.execute(
+                "INSERT INTO demandes_reinit (nom_wifi, demande_le, demande_ts, ip, statut, "
+                "jeton_hash, expire_ts, traite_le, traite_par) "
+                "VALUES (?, ?, ?, ?, 'approuvee', ?, ?, ?, ?)",
+                (nom, _now(), maintenant, (ip or "")[:45], _empreinte_jeton(jeton), expire,
+                 _now(), f"approbation:{int(identifiant)} {par}"[:40]))
+            demande = cur.lastrowid
+    finally:
+        conn.close()
+    return True, "Lien créé après validation humaine.", {
+        "jeton": jeton, "expire_ts": expire, "nom_wifi": nom,
+        "demande": demande, "approbation": int(identifiant)}
+
+
+def refuser_demande_reinit(db_path, identifiant: int, par: str = "admin") -> bool:
+    """Refuse une demande en attente : aucune suite, le client devra en refaire une."""
+    conn = connect(db_path)
+    try:
+        with conn:
+            cur = conn.execute("UPDATE demandes_reinit SET statut = 'refusee', traite_le = ?, "
+                               "traite_par = ? WHERE id = ? AND statut = 'en_attente'",
+                               (_now(), (par or "admin")[:40], int(identifiant)))
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def jeton_reinit_valide(db_path, jeton: str) -> dict | None:
+    """Jeton encore valable (sans le consommer) : nom du Wi-Fi et echeance.
+
+    Sert a afficher le formulaire. Ne rend jamais un jeton expire, deja consomme, annule
+    ou refuse — les trois cas sont indiscernables pour le client.
+    """
+    if not jeton:
+        return None
+    conn = connect(db_path)
+    try:
+        ligne = conn.execute(
+            "SELECT nom_wifi, expire_ts FROM demandes_reinit WHERE jeton_hash = ? "
+            "AND statut = 'approuvee' AND expire_ts > ?",
+            (_empreinte_jeton(jeton), int(time.time()))).fetchone()
+        return {"nom_wifi": ligne["nom_wifi"], "expire_ts": ligne["expire_ts"]} if ligne else None
+    finally:
+        conn.close()
+
+
+def consommer_jeton_reinit(db_path, jeton: str) -> str | None:
+    """Consomme le jeton atomiquement et rend le Wi-Fi concerne (None si deja servi).
+
+    Deux clics simultanes sur le meme lien : un seul UPDATE conditionnel passe, donc un
+    seul des deux peut changer le mot de passe. Le statut `utilisee` est ecrit AVANT la
+    modification du mot de passe : un jeton ne peut jamais servir deux fois.
+    """
+    if not jeton:
+        return None
+    conn = connect(db_path)
+    try:
+        with conn:
+            ligne = conn.execute(
+                "SELECT id, nom_wifi FROM demandes_reinit WHERE jeton_hash = ? "
+                "AND statut = 'approuvee' AND expire_ts > ?",
+                (_empreinte_jeton(jeton), int(time.time()))).fetchone()
+            if not ligne:
+                return None
+            cur = conn.execute("UPDATE demandes_reinit SET statut = 'utilisee', traite_le = ? "
+                               "WHERE id = ? AND statut = 'approuvee'",
+                               (_now(), ligne["id"]))
+            if cur.rowcount != 1:
+                return None
+            return ligne["nom_wifi"]
     finally:
         conn.close()
 
@@ -2738,10 +3108,23 @@ def etat_cia(db_client, db_monitor, agents: list[dict] | None = None,
 
 
 # ----------------------------------------------------------------- jetons API ---
+# Droits qu'un jeton d'API peut porter. Un jeton sans droit explicite est en LECTURE seule :
+# `reinitialiser` doit etre demande nommement, il n'est jamais herite.
+DROITS_API = {"etat", "vendeurs", "agents", "approbations", "historique", "rang", "zones",
+              "reinitialiser"}
+DROITS_API_LECTURE = DROITS_API - {"reinitialiser"}
+
 # Un jeton par usage, avec expiration et revocation. L'empreinte est stockee (PBKDF2),
 # jamais le jeton : on ne peut donc l'afficher qu'une fois, a sa creation.
-def creer_jeton_api(db_path, nom: str, jours: int = 30,
-                    par: str = "") -> tuple[bool, str, str]:
+def creer_jeton_api(db_path, nom: str, jours: int | str = 30,
+                    par: str = "", portee: str = "",
+                    droits: str = "") -> tuple[bool, str, str]:
+    """Cree un jeton nomme, borne a un perimetre et a des droits.
+
+    `portee` : '' (tous les clients), 'WIFI:<NOM>' ou 'ZONE:<ZONE>'.
+    `droits` : liste separee par des virgules parmi DROITS_API ; vide = lecture seule.
+    Le jeton en clair n'est rendu qu'ici : la base ne garde que son empreinte PBKDF2.
+    """
     import auth
     nom = normaliser(nom, 24)
     if not nom:
@@ -2750,30 +3133,41 @@ def creer_jeton_api(db_path, nom: str, jours: int = 30,
         jours = max(1, int(jours))
     except (TypeError, ValueError):
         return False, "Duree invalide (en jours).", ""
+    portee = (portee or "").strip().upper()
+    genre, _, valeur = portee.partition(":")
+    if portee and (genre not in ("WIFI", "ZONE") or not valeur.strip()):
+        return False, "Perimetre invalide : vide, WIFI:<NOM> ou ZONE:<ZONE>.", ""
+    demandes = {d.strip().lower() for d in (droits or "").split(",") if d.strip()}
+    inconnus = demandes - DROITS_API
+    if inconnus:
+        return False, "Droit(s) inconnu(s) : " + ", ".join(sorted(inconnus)), ""
     jeton = secrets.token_urlsafe(24)
     expire = int(time.time()) + jours * 86400
     conn = connect(db_path)
     try:
         with conn:
-            conn.execute("INSERT INTO jetons_api (nom, empreinte, expire_ts, cree_le, par) "
-                         "VALUES (?, ?, ?, ?, ?) ON CONFLICT(nom) DO UPDATE SET "
+            conn.execute("INSERT INTO jetons_api (nom, empreinte, expire_ts, cree_le, par, "
+                         "portee, droits) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                         "ON CONFLICT(nom) DO UPDATE SET "
                          "empreinte = excluded.empreinte, expire_ts = excluded.expire_ts, "
-                         "cree_le = excluded.cree_le, par = excluded.par",
-                         (nom, auth.hacher(jeton), expire, _now(), (par or "")[:40]))
+                         "cree_le = excluded.cree_le, par = excluded.par, "
+                         "portee = excluded.portee, droits = excluded.droits",
+                         (nom, auth.hacher(jeton), expire, _now(), (par or "")[:40],
+                          portee, ",".join(sorted(demandes))))
     finally:
         conn.close()
     return True, f"Jeton « {nom} » cree, valable {jours} jour(s).", jeton
 
 
 def verifier_jeton_api(db_path, jeton: str) -> dict | None:
-    """Rend {nom, expire_ts} si le jeton est valide et non expire, sinon None."""
+    """Rend {nom, expire_ts, portee, droits} si le jeton est valide, sinon None."""
     import auth
     if not jeton:
         return None
     conn = connect(db_path)
     try:
         lignes = [dict(l) for l in conn.execute(
-            "SELECT nom, empreinte, expire_ts FROM jetons_api")]
+            "SELECT nom, empreinte, expire_ts, portee, droits FROM jetons_api")]
     finally:
         conn.close()
     maintenant = int(time.time())
@@ -2781,17 +3175,19 @@ def verifier_jeton_api(db_path, jeton: str) -> dict | None:
         if int(ligne["expire_ts"] or 0) <= maintenant:
             continue
         if auth.verifier(jeton, ligne["empreinte"]):
-            return {"nom": ligne["nom"], "expire_ts": int(ligne["expire_ts"])}
+            return {"nom": ligne["nom"], "expire_ts": int(ligne["expire_ts"]),
+                    "portee": ligne["portee"] or "", "droits": ligne["droits"] or ""}
     return None
 
 
 def jetons_api(db_path) -> list[dict]:
-    """Liste des jetons (jamais leur valeur) avec leur echeance et leur etat."""
+    """Liste des jetons (jamais leur valeur) avec perimetre, droits, echeance et etat."""
     maintenant = int(time.time())
     conn = connect(db_path)
     try:
         lignes = [dict(l) for l in conn.execute(
-            "SELECT nom, expire_ts, cree_le, par FROM jetons_api ORDER BY nom")]
+            "SELECT nom, expire_ts, cree_le, par, portee, droits "
+            "FROM jetons_api ORDER BY nom")]
     finally:
         conn.close()
     for ligne in lignes:
@@ -2810,6 +3206,154 @@ def revoquer_jeton_api(db_path, nom: str) -> bool:
         return cur.rowcount > 0
     finally:
         conn.close()
+
+
+# ------------------------------- perimetre et droits d'un agent (jeton API) ---
+# Un agent ne doit recevoir QUE son perimetre et que les champs dont il a besoin. Un
+# mot de passe vendeur, un code d'acces ou la liste des clients d'un autre perimetre ne
+# sortent donc jamais par /api, meme si le jeton est valide.
+CHAMPS_VENDEUR_PUBLICS = ("nom", "numero", "prenom", "telephone", "email", "zone", "wifi",
+                          "tablette", "cree_le", "nb_tickets", "total_pris", "total_verse",
+                          "dette", "ventes", "pertes")
+
+
+def droits_jeton(fiche: dict) -> set[str]:
+    """Droits effectifs d'un jeton : vide = lecture seule, jamais d'ecriture implicite."""
+    brut = (fiche.get("droits") or "").strip()
+    if not brut:
+        return set(DROITS_API_LECTURE)
+    return {d for d in (x.strip() for x in brut.split(",")) if d in DROITS_API}
+
+
+def lignes_clients_wifi(db_path) -> list[dict]:
+    """Clients Wi-Fi avec leur zone et leur contact (aucun secret)."""
+    conn = connect(db_path)
+    try:
+        return [dict(l) for l in conn.execute(
+            "SELECT nom_wifi, COALESCE(ville, '') AS ville, "
+            "COALESCE(nom_client, '') AS nom_client, COALESCE(prenom_client, '') AS prenom_client, "
+            "COALESCE(telephone, '') AS telephone FROM clients_wifi")]
+    finally:
+        conn.close()
+
+
+def perimetre_clients(db_path, portee: str) -> list[str] | None:
+    """Clients autorises par un perimetre : None = tous, [] = aucun (perimetre vide).
+
+    '' (tous) | 'WIFI:<NOM>' | 'ZONE:<ZONE>'. Une portee qui ne correspond a rien rend
+    une liste vide, jamais l'ensemble : une faute de frappe ferme l'acces au lieu de
+    l'ouvrir.
+    """
+    portee = (portee or "").strip().upper()
+    if not portee:
+        return None
+    genre, _, valeur = portee.partition(":")
+    valeur = valeur.strip()
+    lignes = lignes_clients_wifi(db_path)
+    if genre == "WIFI":
+        nom = normaliser(valeur, 24)
+        return [l["nom_wifi"] for l in lignes if l["nom_wifi"] == nom]
+    if genre == "ZONE":
+        cle = normaliser(valeur, 30)
+        return [l["nom_wifi"] for l in lignes if normaliser(l["ville"], 30) == cle]
+    return []
+
+
+def fiche_vendeur_publique(fiche: dict) -> dict:
+    """La fiche vendeur telle qu'un agent peut la voir : sans mot de passe ni code d'acces."""
+    return {cle: fiche.get(cle) for cle in CHAMPS_VENDEUR_PUBLICS}
+
+
+def vendeurs_du_perimetre(db_path, perimetre: list[str] | None = None) -> list[dict]:
+    autorises = None if perimetre is None else set(perimetre)
+    return [fiche_vendeur_publique(f) for f in fiches_tous(db_path)
+            if autorises is None or (f.get("wifi") or "") in autorises]
+
+
+def historique_vendeurs(db_path, perimetre: list[str] | None = None) -> list[dict]:
+    """Ventes cumulees par vendeur, dans le perimetre : ce que l'agent historique recoit.
+
+    WifiBot ne stocke pas de date de fin de contrat : on rend la date de creation de la
+    fiche (`debut`) et les totaux reellement en base, sans inventer de fin.
+    """
+    autorises = None if perimetre is None else set(perimetre)
+    lignes = []
+    for f in fiches_tous(db_path):
+        wifi = f.get("wifi") or ""
+        if autorises is not None and wifi not in autorises:
+            continue
+        ventes = f.get("ventes") or {}
+        lignes.append({
+            "client_wifi": wifi,
+            "vendeur": f.get("nom") or "",
+            "numero": f.get("numero") or "",
+            "zone": f.get("zone") or "",
+            "debut": f.get("cree_le") or "",
+            "tickets": int(f.get("nb_tickets") or 0),
+            "vendu": float(f.get("total_pris") or 0),
+            "verse": float(f.get("total_verse") or 0),
+            "reste": float(f.get("dette") or 0),
+            "trente_jours": ventes.get("mois") or {},
+        })
+    return sorted(lignes, key=lambda x: (x["client_wifi"], x["debut"], x["vendeur"]))
+
+
+def classement_agents(db_path, perimetre: list[str] | None = None) -> dict:
+    """Classement clients et vendeurs par ventes cumulees, dans le perimetre."""
+    autorises = None if perimetre is None else set(perimetre)
+    fiches = [f for f in fiches_tous(db_path)
+              if autorises is None or (f.get("wifi") or "") in autorises]
+    clients: dict[str, dict] = {}
+    for c in lignes_clients_wifi(db_path):
+        if autorises is not None and c["nom_wifi"] not in autorises:
+            continue
+        clients[c["nom_wifi"]] = {"client_wifi": c["nom_wifi"], "zone": c["ville"],
+                                  "client": " ".join(x for x in (c["nom_client"],
+                                                                 c["prenom_client"]) if x).strip(),
+                                  "vendeurs": 0, "tickets": 0, "vendu": 0.0, "reste": 0.0}
+    for f in fiches:
+        wifi = f.get("wifi") or ""
+        ligne = clients.setdefault(wifi, {"client_wifi": wifi, "zone": f.get("zone") or "",
+                                          "client": "", "vendeurs": 0, "tickets": 0,
+                                          "vendu": 0.0, "reste": 0.0})
+        ligne["vendeurs"] += 1
+        ligne["tickets"] += int(f.get("nb_tickets") or 0)
+        ligne["vendu"] += float(f.get("total_pris") or 0)
+        ligne["reste"] += float(f.get("dette") or 0)
+    classement_clients = sorted(clients.values(), key=lambda x: x["vendu"], reverse=True)
+    classement_vendeurs = sorted(
+        ({"vendeur": f.get("nom") or "", "numero": f.get("numero") or "",
+          "client_wifi": f.get("wifi") or "", "zone": f.get("zone") or "",
+          "tickets": int(f.get("nb_tickets") or 0), "vendu": float(f.get("total_pris") or 0),
+          "reste": float(f.get("dette") or 0)} for f in fiches),
+        key=lambda x: x["vendu"], reverse=True)
+    for rang, ligne in enumerate(classement_clients, 1):
+        ligne["rang"] = rang
+    for rang, ligne in enumerate(classement_vendeurs, 1):
+        ligne["rang"] = rang
+    return {"classement_clients": classement_clients,
+            "classement_vendeurs": classement_vendeurs}
+
+
+def zones_du_perimetre(db_path, perimetre: list[str] | None = None) -> dict:
+    """Clients groupes par zone, avec le nombre de vendeurs de chacun."""
+    autorises = None if perimetre is None else set(perimetre)
+    comptes: dict[str, int] = {}
+    for f in fiches_tous(db_path):
+        wifi = f.get("wifi") or ""
+        if autorises is None or wifi in autorises:
+            comptes[wifi] = comptes.get(wifi, 0) + 1
+    zones: dict[str, list[dict]] = {}
+    for c in lignes_clients_wifi(db_path):
+        if autorises is not None and c["nom_wifi"] not in autorises:
+            continue
+        zone = (c["ville"] or "ZONE NON RENSEIGNEE").upper()
+        zones.setdefault(zone, []).append({
+            "client_wifi": c["nom_wifi"],
+            "client": " ".join(x for x in (c["nom_client"], c["prenom_client"]) if x).strip(),
+            "telephone": c["telephone"],
+            "vendeurs": comptes.get(c["nom_wifi"], 0)})
+    return zones
 
 
 def coupures_tarifs(db_path) -> list[dict]:
@@ -2842,7 +3386,7 @@ def solde_par_coupure(db_path, vendeur: str, periode: str = "mois") -> list[dict
     conn = connect(db_path)
     try:
         lignes = conn.execute(
-            "SELECT t.coupure AS coupure, COUNT(*) AS nb, COALESCE(SUM(t.coupure), 0) AS vendu "
+            "SELECT t.coupure AS coupure, COUNT(*) AS nb, COALESCE(SUM(t.coupure), 0) AS vendu "  # nosec B608
             "FROM tickets t WHERE t.vendeur = ? AND t.ts >= ? AND " + EST_VENTE +
             " GROUP BY t.coupure ORDER BY t.coupure", (nom, depuis)).fetchall()
         verse = float(conn.execute(
@@ -2916,7 +3460,7 @@ def total_jour(db_path) -> tuple[int, float]:
     conn = connect(db_path)
     try:
         nb, montant = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t WHERE t.ts >= ? AND "
+            "SELECT COUNT(*), COALESCE(SUM(t.coupure), 0) FROM tickets t WHERE t.ts >= ? AND "  # nosec B608
             + EST_VENTE, (depuis,)).fetchone()
         return int(nb), float(montant)
     finally:

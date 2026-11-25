@@ -36,7 +36,9 @@ RISQUES: list[dict] = [
      "statut": "sans_objet",
      "chez_nous": "Aucun document, page web ou e-mail n'est lu par le programme comme une "
                   "instruction. Les e-mails sont des champs de texte affichés échappés.",
-     "verifier": "aucun appel réseau entrant hors /heartbeat et /event"},
+     "verifier": "monitor.py : /health, /bots, /agents, /etat, /events, /incidents, /register, "
+                 "/heartbeat, /agent, /event — aucune n'exécute un contenu reçu ; portail : pages "
+                 "publiques limitées, /api sous jeton"},
     {"n": 3, "nom": "Prompt Extraction", "famille": "prompt",
      "pourquoi": "Des secrets ou des règles internes sont dans le prompt.",
      "defense": "Aucun secret dans le prompt, minimiser les instructions.",
@@ -123,18 +125,23 @@ RISQUES: list[dict] = [
     {"n": 14, "nom": "Confused Deputy", "famille": "identite",
      "pourquoi": "L'agent agit avec plus de droits que l'utilisateur.",
      "defense": "Délégation, propagation d'identité, scopes.",
-     "statut": "partiel",
-     "chez_nous": "Un seul rôle (administrateur) : il n'y a pas d'identité intermédiaire à "
-                  "usurper. À revoir le jour où tu ouvres des comptes vendeurs avec leurs "
-                  "propres droits.",
-     "verifier": "portail.py : _session() unique, pas de rôle par utilisateur"},
+     "statut": "couvert",
+     "chez_nous": "Le bot n'agit pas avec les droits de l'administrateur : son jeton est "
+                  "borné (rang, zones, réinitialiser), il n'ouvre aucune page admin, et une "
+                  "réinitialisation exige l'approbation d'un administrateur connecté. Un seul "
+                  "rôle humain aujourd'hui ; à revérifier le jour où des comptes vendeurs "
+                  "auront leurs propres droits.",
+     "verifier": "tests\\test_bot_agents.py (refus non-admin) ; tests\\test_agents_api.py "
+                 "(403 hors droits, 428 sans approbation)"},
     {"n": 15, "nom": "Token Abuse", "famille": "identite",
      "pourquoi": "Un jeton trop puissant donne accès à tout.",
      "defense": "Jetons courts, scopes minimaux, rotation.",
-     "statut": "partiel",
-     "chez_nous": "Le jeton d'API donne lecture sur /api/etat et /api/vendeurs, comparé à temps "
-                  "constant ; mais il est unique, sans scope ni expiration. Session web : 12 h.",
-     "verifier": "/api/etat sans jeton = 401 ; prévoir PORTAL_API_TOKEN à rotation"},
+     "statut": "couvert",
+     "chez_nous": "Les jetons nommés portent un périmètre (tous / WIFI:<NOM> / ZONE:<ZONE>), "
+                  "des droits explicites et une échéance ; ils sont hachés en PBKDF2 et "
+                  "révocables. Le jeton du .env est en LECTURE seule. Une réinitialisation "
+                  "exige en plus une approbation humaine (428 sans, 409 si invalide/rejouée).",
+     "verifier": "tests\\test_agents_api.py ; python jetons_api.py lister (périmètre + droits)"},
     {"n": 16, "nom": "Identity Spoofing", "famille": "identite",
      "pourquoi": "L'identité est déclarée par le client lui-même.",
      "defense": "Identité cryptographique, mTLS.",
@@ -146,9 +153,12 @@ RISQUES: list[dict] = [
      "pourquoi": "N'importe quel agent peut s'enregistrer.",
      "defense": "Authentification, liste d'autorisation, attestation.",
      "statut": "couvert",
-     "chez_nous": "Aucun endpoint d'enregistrement. Les deux bots et le portail posent un verrou "
-                  ".lock avec leur pid : une seconde instance refuse de démarrer.",
-     "verifier": "lancer portail.py deux fois : « Une autre instance tourne deja », code 2"},
+     "chez_nous": "Aucun endpoint d'enregistrement. Les cinq briques (monitor, portail, les "
+                  "deux bots, orchestrateur) posent un verrou .lock avec leur pid : une "
+                  "seconde instance refuse de démarrer. Un moniteur en double écouterait le "
+                  "même port (SO_REUSEADDR l'autorise sous Windows).",
+     "verifier": "lancer monitor.py deux fois : « Une autre instance tourne deja », code 2 ; "
+                 "tests\\test_durcissement.py"},
     {"n": 18, "nom": "Capability Spoofing", "famille": "agents",
      "pourquoi": "L'orchestrateur croit les capacités déclarées.",
      "defense": "Capacités déterminées côté serveur.",
@@ -167,10 +177,12 @@ RISQUES: list[dict] = [
     {"n": 20, "nom": "Privilege Chaining", "famille": "agents",
      "pourquoi": "Une permission est vérifiée au premier agent seulement.",
      "defense": "Autorisation à chaque étape.",
-     "statut": "partiel",
-     "chez_nous": "Pas de chaîne d'agents. Seul point à surveiller : l'orchestrateur peut "
-                  "relancer une brique, il ne peut rien exécuter d'autre (scripts en liste fixe).",
-     "verifier": "orchestrateur.relancer() : script issu de SURVEILLES, sinon False"},
+     "statut": "couvert",
+     "chez_nous": "Aucune chaîne d'agents : chaque appel HTTP est réauthentifié (session ou "
+                  "jeton) et chaque route vérifie son droit. Le seul pouvoir croisé est la "
+                  "relance d'un script dont le nom vient d'une liste fixe ; aucun agent ne "
+                  "peut élargir les droits d'un autre.",
+     "verifier": "orchestrateur.SURVEILLES (liste fixe) ; tests\\test_agents_api.py (droit par route)"},
     {"n": 21, "nom": "Privilege Composition", "famille": "agents",
      "pourquoi": "Des capacités sûres séparément deviennent dangereuses combinées.",
      "defense": "Politique de flux de données, isolation.",
@@ -238,9 +250,10 @@ RISQUES: list[dict] = [
      "pourquoi": "Une action critique peut partir seule.",
      "defense": "Validation humaine pour les actions sensibles.",
      "statut": "couvert",
-     "chez_nous": "Suppression de vendeur et modification de tarif passent par « ✅ Valider » / "
-                  "« ❌ Refuser » ; rien n'est appliqué avant la décision, et une demande déjà "
-                  "traitée ne peut pas être rejouée.",
+     "chez_nous": "Suppression de vendeur, modification de tarif et réinitialisation d'un "
+                  "compte client passent par « ✅ Valider » / « ❌ Refuser » ; rien n'est "
+                  "appliqué avant la décision, et une demande déjà traitée ne peut pas être "
+                  "rejouée. Seul un administrateur connecté valide un reset.",
      "verifier": "tests\\test_approbations.py (refus, double décision, traçabilité)"},
     {"n": 31, "nom": "Insufficient Logging", "famille": "exploitation",
      "pourquoi": "Les actions ne laissent pas de trace.",
@@ -254,16 +267,24 @@ RISQUES: list[dict] = [
      "pourquoi": "L'agent peut modifier ses propres journaux.",
      "defense": "Journaux externes, immuables.",
      "statut": "partiel",
-     "chez_nous": "Les journaux sont des fichiers locaux : un compte Windows ayant accès au "
-                  "dossier peut les modifier. Rien ne part vers un hôte externe.",
-     "verifier": "prévoir une copie quotidienne hors du poste (à faire)"},
+     "chez_nous": "Les journaux sont scellés (empreintes sha256, tailles et HMAC dans monitor.db) : "
+                  "une réécriture ou une troncature est détectée ; une simple croissance (le "
+                  "service qui écrit) est signalée comme normale, pas comme une falsification. "
+                  "Une copie horodatée avec son sceau part chaque jour "
+                  "vers OneDrive (tâche 3 h 10 + rattrapage au logon). Reste à faire : une "
+                  "destination hors du compte Windows (VPS ou compte distinct) — la copie "
+                  "cloud actuelle reste supprimable par le même compte.",
+     "verifier": "python scellement.py verifier ; verifier-copie <dest> ; "
+                 "tests\\test_copie_journaux.py ; schtasks /Query /TN WifiBot-copie-journaux"},
     {"n": 33, "nom": "Supply Chain", "famille": "exploitation",
      "pourquoi": "Les dépendances sont considérées comme fiables.",
      "defense": "SBOM, signature, analyse des dépendances, liste d'autorisation.",
      "statut": "partiel",
-     "chez_nous": "Deux dépendances seulement (python-telegram-bot épinglé, httpx en >=). Pas "
-                  "de SBOM, pas de vérification de hachage.",
-     "verifier": "requirements.txt ; épingler httpx et générer un SBOM (à faire)"},
+     "chez_nous": "Deux dépendances directes épinglées ; requirements.lock porte les versions "
+                  "ET les hachages sha256 (installation --require-hashes) ; sbom.json est "
+                  "régénéré par outils_sbom.py. Reste à faire : signature cryptographique du "
+                  "SBOM et analyse automatique des vulnérabilités (aucun outil installé).",
+     "verifier": "tests\\test_durcissement.py (hachages + SBOM) ; python outils_sbom.py"},
     {"n": 34, "nom": "Denial of Wallet", "famille": "exploitation",
      "pourquoi": "Aucun budget d'appels : la facture explose.",
      "defense": "Limite de débit, quota, budget.",

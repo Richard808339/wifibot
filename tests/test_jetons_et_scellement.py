@@ -129,6 +129,21 @@ def main() -> None:
     etat = scellement.verifier(dossier, base_mon)
     verifie("intact juste apres scellement", etat["intact"] is True, str(etat))
 
+    # le service ecrit : le journal grandit, ce n'est pas une falsification
+    ajout = "ligne 3\n"
+    with open(dossier / "portail.log", "ab") as flux:   # binaire : pas de traduction \n -> \r\n
+        flux.write(ajout.encode("utf-8"))
+    etat = scellement.verifier(dossier, base_mon)
+    verifie("croissance signalee, pas une modification",
+            etat["intact"] is True and etat["grandis"].get("portail.log") == len(ajout), str(etat))
+    (dossier / "portail.log").write_text("ligne 1\nligne 2\n", encoding="utf-8")
+
+    # troncature : les octets scelles ne sont plus la
+    (dossier / "bot.log").write_text("demar", encoding="utf-8")
+    etat = scellement.verifier(dossier, base_mon)
+    verifie("troncature detectee", "bot.log" in etat["modifies"], str(etat))
+    (dossier / "bot.log").write_text("demarrage\n", encoding="utf-8")
+
     (dossier / "portail.log").write_text("ligne 1 modifiee\nligne 2\n", encoding="utf-8")
     etat = scellement.verifier(dossier, base_mon)
     verifie("modification detectee", etat["intact"] is False and "portail.log" in etat["modifies"],

@@ -1,6 +1,6 @@
 {
-  "source": "inventaire pip/uv (liste des paquets installes), pas un SBOM SPDX/CycloneDX signe",
-  "genere_le": "2026-11-24 19:23",
+  "source": "inventaire pip/uv de l'environnement installé — pas un SBOM SPDX/CycloneDX signé",
+  "genere_le": "2026-11-25 21:37",
   "python": "3.11.16",
   "paquets": [
     {
@@ -30,10 +30,6 @@
     {
       "name": "python-telegram-bot",
       "version": "21.11.1"
-    },
-    {
-      "name": "typing-extensions",
-      "version": "4.16.0"
     }
   ]
 }

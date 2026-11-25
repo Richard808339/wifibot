@@ -56,7 +56,7 @@ def _refus(events: list[dict]) -> dict[str, int]:
 def _compte(db_path, table: str) -> int:
     conn = core.connect(db_path)
     try:
-        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])  # nosec B608
     except Exception:
         return 0
     finally:

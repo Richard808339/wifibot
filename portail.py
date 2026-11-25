@@ -33,14 +33,14 @@ import evts
 import journal as journal_mod
 import securite
 import tableaux
-from config import (ADMIN_PASSWORD_HASH, BASE, BOT_LABEL, CLIENT_BOT_USERNAME,
+from config import (ADMIN_PASSWORD_HASH, APP_CLIENT, BASE, BOT_LABEL, CLIENT_BOT_USERNAME,
                     CLIENT_MONTRE_VENDEURS, DB_CLIENT, DB_MONITOR, MIKROTIK_HOST, MIKROTIK_PORT,
                     MONITOR_URL, PORTAL_URL)
 
 import verrou
 
 PORT = int(os.environ.get("PORTAL_PORT", "8100"))
-BIND = os.environ.get("PORTAL_BIND", "0.0.0.0")
+BIND = os.environ.get("PORTAL_BIND", "127.0.0.1")   # LAN/Tailscale : PORTAL_BIND dans .env
 DUREE_SESSION = 12 * 3600
 API_TOKEN = os.environ.get("PORTAL_API_TOKEN", "")
 # Vitrines publiques generees par le reseau d'agents (dossier voisin, jamais ecrit ici).
@@ -81,10 +81,11 @@ def manifeste(demarrer: str = "/") -> bytes:
     l'accueil, elle n'entre jamais telle quelle dans le manifeste.
     """
     depart = demarrer if DEMARRAGE_CLIENT.fullmatch(demarrer or "") else "/"
+    # Nom de l'application installable (PWA), réglable par WIFIBOT_APP_CLIENT.
     return json.dumps({
-        "name": "WifiBot — Réseau Wi-Fi",
-        "short_name": "WifiBot",
-        "description": "Portail WifiBot : mes services, mes vendeurs, mes ventes.",
+        "name": APP_CLIENT,
+        "short_name": APP_CLIENT,
+        "description": "Mon réseau Wi-Fi : mes vendeurs, mes tickets, mes ventes.",
         "lang": "fr",
         "start_url": depart,
         "scope": "/",
@@ -497,7 +498,7 @@ def empreinte_client(d: dict) -> str:
         "ventes": d["ventes"], "dette": d["dette"], "verse30": d["verse30"],
         "tarifs": d["tarifs"],
     }, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha1(matiere.encode()).hexdigest()[:12]
+    return hashlib.sha256(matiere.encode()).hexdigest()[:12]
 
 
 def lignes_rapport(d: dict) -> list[str]:
@@ -688,9 +689,15 @@ Lecture seule : aucune modification n'est possible depuis cette page.</p>
 
 
 def _flash(texte: str, erreur: bool = False, bouton: str = "") -> str:
+    """Bandeau de message. Le texte est TOUJOURS echappe : il vient souvent de l'URL.
+
+    Sans cela, `/client/login?...&err=<script>` reflechissait le parametre tel quel. Les
+    messages sont du texte, jamais du HTML ; les liens passent par `bouton` (interne).
+    """
     if not texte:
         return ""
-    return (f'<div class="flash{" err" if erreur else ""}"><span>{texte}</span>{bouton}</div>')
+    return (f'<div class="flash{" err" if erreur else ""}">'
+            f'<span>{html.escape(str(texte))}</span>{bouton}</div>')
 
 
 def page_portail_client(client: dict, connecte: bool = False) -> bytes:
@@ -820,7 +827,7 @@ def page_service_web(service: dict, connecte: bool, flash: str = "", erreur: boo
                 f'<span class="info">→</span></a>' for x in resultats)
             gestion += f'<div class="liste-services">{lien}</div>'
         else:
-            gestion += _flash(f"Aucun vendeur ne correspond à « {html.escape(motif)} » dans ce "
+            gestion += _flash(f"Aucun vendeur ne correspond à « {motif} » dans ce "
                               f"service.", erreur=True)
 
     lignes_vendeurs = "".join(
@@ -1305,18 +1312,31 @@ lecture, et jamais l'API ouverte à Internet.</p>"""
 
 
 def jeton_client(nom_wifi: str) -> str:
-    """Jeton de session pour UN client (prefixe client:), signe comme celui de l'admin."""
-    return jeton(f"client:{core.normaliser(nom_wifi, 24)}")
+    """Jeton de session pour UN client : Wi-Fi + etiquette de session courante.
+
+    L'etiquette vient de `comptes_client.session_tag` et change a chaque mot de passe :
+    une reinitialisation (ou une regeneration admin) coupe donc la session ouverte.
+    """
+    nom = core.normaliser(nom_wifi, 24)
+    return jeton(f"client:{nom}:{core.tag_session_client(DB_CLIENT, nom)}")
 
 
-def wifi_de_session_client(valeur: str) -> str | None:
-    """Rend le Wi-Fi porte par un jeton client valide, sinon None. Un jeton admin est refuse."""
+def session_client(valeur: str) -> tuple[str, str] | None:
+    """(Wi-Fi, etiquette) d'un jeton client valide, sinon None. Un jeton admin est refuse."""
     if not jeton_valide(valeur):
         return None
     charge = valeur.rsplit(".", 2)[0]
     if not charge.startswith("client:"):
         return None
-    return charge.split(":", 1)[1].strip() or None
+    nom, _, etiquette = charge[len("client:"):].partition(":")
+    nom = nom.strip()
+    return (nom, etiquette.strip()) if nom else None
+
+
+def wifi_de_session_client(valeur: str) -> str | None:
+    """Rend le Wi-Fi porte par un jeton client valide, sinon None (sans l'etiquette)."""
+    sess = session_client(valeur)
+    return sess[0] if sess else None
 
 
 def page_client_login(client: dict, creation: bool = False, erreur: str = "",
@@ -1365,11 +1385,20 @@ def page_client_login(client: dict, creation: bool = False, erreur: str = "",
         action = "creer"
     else:
         titre = "Connexion à votre plateforme"
-        aide = "Entrez le mot de passe de votre plateforme."
+        aide = ("Entrez le mot de passe de votre plateforme. Cinq essais ratés bloquent le "
+                "compte 15 minutes.")
         champs = ('<label>Mot de passe<input type="password" name="mdp" required '
                   'autocomplete="current-password"></label>')
         choix = ""
         action = "entrer"
+    # Reinitialisation en libre-service : le client DEMANDE, l'operateur approuve. Le
+    # bouton ne change aucun mot de passe — il cree une demande en attente.
+    lien_oubli = ""
+    if not creation:
+        lien_oubli = (f'<p style="color:#94a3b8;font-size:13px">Mot de passe oublié ? '
+                      f'<a href="/client/reinit?wifi={quote(nom)}">Demander une réinitialisation</a> '
+                      f'— l\'administrateur approuve, puis vous choisissez un nouveau mot de '
+                      f'passe.</p>')
     corps = f"""{_flash(erreur or flash, bool(erreur))}
 <h2>{titre}</h2>
 <p class="identite">{html.escape(identite)} · <code>{html.escape(nom)}</code></p>
@@ -1382,11 +1411,122 @@ def page_client_login(client: dict, creation: bool = False, erreur: str = "",
   <div class="rangee">{champs}</div>
   <button type="submit">🔓 {"Créer et entrer" if creation else "Entrer"}</button>
 </form>
-<p style="color:#94a3b8;font-size:13px">Mot de passe oublié : demandez à l'administrateur
-de vous le redonner. Vous verrez uniquement vos vendeurs, vos tickets et vos propres clients —
-jamais les données d'un autre client.</p>"""
+{lien_oubli}
+<p style="color:#94a3b8;font-size:13px">Vous verrez uniquement vos vendeurs, vos tickets et vos
+propres clients — jamais les données d'un autre client.</p>"""
     return _page("Plateforme client", corps, connecte=False,
                  entete=f"📶 {nom} — Plateforme client")
+
+
+def _identite_client(client: dict) -> str:
+    """Nom lisible du client (civilite + nom + prenom), sinon son nom de Wi-Fi."""
+    civ = core.civilite_courte(client.get("civilite") or "")
+    return " ".join(x for x in (civ, client.get("nom_client"), client.get("prenom_client"))
+                    if x).strip() or client["nom_wifi"]
+
+
+def page_client_reinit(client: dict, fait: str = "", erreur: str = "") -> bytes:
+    """Demande de reinitialisation vue par le client : un clic, aucun mot de passe touche.
+
+    La page ne promet pas un lien immediat : elle dit que l'administrateur doit approuver.
+    C'est la contrepartie du fait que n'importe qui connaissant le nom du Wi-Fi peut
+    ouvrir cette page — sans approbation, la demande ne donne aucun droit.
+    """
+    nom = client["nom_wifi"]
+    if fait:
+        corps = f"""{_flash(fait)}
+<h2>Demande transmise</h2>
+<p>L'administrateur de la plateforme a été prévenu. S'il approuve la demande, vous recevrez
+un lien valable <b>15 minutes</b> pour choisir un nouveau mot de passe.</p>
+<p style="color:#94a3b8;font-size:13px">Aucun mot de passe n'a été modifié : tant que la
+demande n'est pas approuvée, votre mot de passe actuel reste le seul qui ouvre votre
+plateforme.</p>
+<p><a class="bouton" href="/client/login?wifi={quote(nom)}">← Revenir à la connexion</a></p>"""
+    else:
+        corps = f"""{_flash(erreur, True)}
+<h2>Réinitialiser mon mot de passe</h2>
+<p class="identite">{html.escape(_identite_client(client))} · <code>{html.escape(nom)}</code></p>
+<p>Votre demande sera envoyée à l'administrateur. S'il l'approuve, vous recevrez un lien
+valable <b>15 minutes</b> pour choisir vous-même un nouveau mot de passe.</p>
+<form class="crud" method="post" action="/client/reinit">
+  <input type="hidden" name="wifi" value="{html.escape(nom)}">
+  <button type="submit">🔑 Demander la réinitialisation</button>
+</form>
+<p><a href="/client/login?wifi={quote(nom)}">← Revenir à la connexion</a></p>
+<p style="color:#94a3b8;font-size:13px">Le lien est à usage unique. Sans l'accord de
+l'administrateur, cette demande ne change rien : personne ne peut prendre votre compte avec
+ce bouton.</p>"""
+    return _page("Réinitialisation", corps, connecte=False,
+                 entete=f"📶 {nom} — Réinitialisation")
+
+
+def page_nouveau_mdp_reinit(client: dict, jeton: str, minutes: int = 15,
+                            erreur: str = "") -> bytes:
+    """Formulaire du lien a usage unique : le client choisit son nouveau mot de passe."""
+    nom = client.get("nom_wifi") or ""
+    corps = f"""{_flash(erreur, True)}
+<h2>Choisir un nouveau mot de passe</h2>
+<p class="identite">{html.escape(_identite_client(client))} · <code>{html.escape(nom)}</code></p>
+<p>Lien valable encore <b>{max(1, int(minutes))} minute(s)</b>, à usage unique.</p>
+<form class="crud" method="post" action="/client/reinit/{quote(jeton, safe='')}">
+  <label>Nouveau mot de passe<input type="password" name="mdp" minlength="8" required
+    autocomplete="new-password" autofocus placeholder="8 caractères minimum"></label>
+  <label>Confirmation<input type="password" name="mdp2" minlength="8" required
+    autocomplete="new-password"></label>
+  <button type="submit">💾 Enregistrer et me connecter</button>
+</form>
+<p style="color:#94a3b8;font-size:13px">Après l'enregistrement, ce lien ne fonctionne plus.
+Votre ancien mot de passe est immédiatement refusé.</p>"""
+    return _page("Nouveau mot de passe", corps, connecte=False,
+                 entete=f"📶 {nom} — Nouveau mot de passe")
+
+
+def page_lien_expire() -> bytes:
+    """Jeton inconnu, expire ou deja consomme : meme reponse pour les trois cas."""
+    corps = """<h2>Lien expiré</h2>
+<p>Ce lien de réinitialisation est expiré, a déjà servi, ou n'a jamais existé. Un lien ne
+vaut que <b>15 minutes</b> et ne sert qu'une fois.</p>
+<p>Refaites une demande depuis la page de connexion de votre plateforme, puis demandez à
+l'administrateur de l'approuver.</p>"""
+    return _page("Lien expiré", corps, connecte=False)
+
+
+def page_compte_bloque(nom_wifi: str, secondes: int) -> bytes:
+    """Cinq essais rates : le COMPTE est suspendu, pas seulement l'adresse IP."""
+    minutes = max(1, (int(secondes) + 59) // 60)
+    corps = f"""<h2>Connexion bloquée</h2>
+<p>Après {core.MAX_ECHECS_COMPTE} essais ratés, la connexion à ce compte est suspendue
+pendant <b>{minutes} minute(s)</b>.</p>
+<p style="color:#94a3b8;font-size:13px">Le blocage porte sur le compte, pas seulement sur
+cette adresse : changer de réseau ne le contourne pas. Mot de passe oublié ?
+<a href="/client/reinit?wifi={quote(nom_wifi)}">Demandez une réinitialisation</a> —
+l'administrateur devra l'approuver.</p>"""
+    return _page("Connexion bloquée", corps, connecte=False,
+                 entete=f"📶 {nom_wifi} — Plateforme client")
+
+
+def page_lien_reinit(lien: str, nom_wifi: str, expire_txt: str, message: str = "") -> bytes:
+    """Administrateur : le lien apparait UNE fois, pret a etre transmis au client."""
+    corps = f"""{_flash(message)}
+<h2>Lien de réinitialisation — {html.escape(nom_wifi)}</h2>
+<p>Transmettez ce lien au client par le canal habituel (téléphone, WhatsApp, Telegram).
+Il ne s'affichera plus ensuite : la base n'en garde que l'empreinte.</p>
+<p><input id="lien" readonly value="{html.escape(lien)}" onclick="this.select()"
+  style="width:100%;padding:10px;border-radius:8px;border:1px solid var(--trait);
+  background:#0f1420;color:var(--texte);font-family:ui-monospace,monospace"></p>
+<p><button type="button" class="bouton" onclick="copier_lien()">📋 Copier le lien</button>
+<a class="bouton" href="/comptes">← Retour aux comptes</a></p>
+<p style="color:#94a3b8;font-size:13px">Valable jusqu'à <b>{html.escape(expire_txt)}</b>
+(15 minutes), à usage unique. Passé ce délai, le client doit refaire une demande.</p>
+<script>
+function copier_lien() {{
+  var champ = document.getElementById('lien');
+  champ.select();
+  try {{ navigator.clipboard.writeText(champ.value); }} catch (e) {{}}
+  try {{ document.execCommand('copy'); }} catch (e) {{}}
+}}
+</script>"""
+    return _page("Lien de réinitialisation", corps)
 
 
 def page_mes_tickets(nom_wifi: str, lignes: list[dict], comptes: dict) -> bytes:
@@ -1499,8 +1639,12 @@ Les mots de passe des tablettes ne sont jamais affichés ici.</p>"""
 
 
 def page_comptes_clients(lignes: list[dict], flash: str = "", erreur: bool = False,
-                         zone: str = "") -> bytes:
-    """Administrateur : les mots de passe de tous les clients, groupés par ville."""
+                         zone: str = "", demandes: list[dict] | None = None) -> bytes:
+    """Administrateur : les mots de passe de tous les clients, groupés par ville.
+
+    En tête, les demandes de réinitialisation EN ATTENTE : chacune s'approuve (lien à usage
+    unique, 15 min) ou se refuse. Une demande non traitée ne change aucun mot de passe.
+    """
     par_ville: dict[str, list[dict]] = {}
     for ligne in lignes:
         par_ville.setdefault(ligne["ville"] or "VILLE NON RENSEIGNEE", []).append(ligne)
@@ -1533,7 +1677,36 @@ def page_comptes_clients(lignes: list[dict], flash: str = "", erreur: bool = Fal
                      f"{rangees}</table></div>")
     if not blocs:
         blocs.append("<p>Aucun client déclaré.</p>")
+    # demandes de reinitialisation : visibles AVANT les mots de passe, car ce sont elles
+    # qui demandent une action. Aucune ne s'applique sans ce clic.
+    demandes = demandes or []
+    if demandes:
+        rangees_d = "".join(
+            f"<tr><td><b>{html.escape(d.get('nom_client') or d['nom_wifi'])}</b> "
+            f"{html.escape(d.get('prenom_client') or '')}<br>"
+            f"<small><code>{html.escape(d['nom_wifi'])}</code></small></td>"
+            f"<td>{html.escape(d.get('ville') or '—')}</td>"
+            f"<td>{html.escape(d.get('demande_le') or '—')}<br>"
+            f"<small>{html.escape(d.get('ip') or '')}</small></td>"
+            f"<td><form method='post' action='/comptes' style='margin:0'>"
+            f"<input type='hidden' name='id' value='{int(d['id'])}'>"
+            f"<button name='action' value='approuver_reinit'>✅ Approuver</button></form></td>"
+            f"<td><form method='post' action='/comptes' style='margin:0'>"
+            f"<input type='hidden' name='id' value='{int(d['id'])}'>"
+            f"<button name='action' value='refuser_reinit' class='btn-danger'>✕ Refuser</button>"
+            f"</form></td></tr>"
+            for d in demandes)
+        bloc_demandes = (f"<h2>Réinitialisations demandées — {len(demandes)} en attente</h2>"
+                         "<div class=\"tableau\"><table><tr><th>Client</th><th>Zone</th>"
+                         "<th>Demandé le</th><th>Approuver</th><th>Refuser</th></tr>"
+                         f"{rangees_d}</table></div>"
+                         "<p style=\"color:#94a3b8;font-size:13px\">« ✅ Approuver » crée un lien "
+                         "à usage unique de 15 minutes, affiché une seule fois : transmettez-le "
+                         "au client. « ✕ Refuser » ne change rien à son mot de passe.</p>")
+    else:
+        bloc_demandes = ""
     corps = f"""{_flash(flash, erreur)}
+{bloc_demandes}
 <h2>Mots de passe des clients</h2>
 <p style="color:#94a3b8;font-size:13px">Le mot de passe est chiffré en base et déchiffré
 uniquement pour cette page d'administration : c'est ce qui permet de le redonner au client
@@ -2331,6 +2504,19 @@ class Portail(BaseHTTPRequestHandler):
         """
         return ip_du_client(self.client_address[0], self.headers)
 
+    def _adresse_publique(self) -> str:
+        """Base d'URL pour un lien transmis au client (vide si l'hote est invalide).
+
+        L'en-tete Host vient du navigateur : il n'est repris que s'il ressemble a un hote
+        (nom ou IP, port facultatif). Sinon le lien reste relatif — jamais d'injection HTML
+        ni de redirection vers un domaine choisi par l'appelant.
+        """
+        hote = (self.headers.get("Host") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9.\-]+(:[0-9]{1,5})?", hote):
+            return ""
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return f"{'https' if proto == 'https' else 'http'}://{hote}"
+
     def handle_one_request(self) -> None:
         """Un navigateur qui ferme l'onglet laisse une connexion a moitie lue :
         sans cela socketserver imprime une trace complete dans le journal."""
@@ -2393,8 +2579,20 @@ class Portail(BaseHTTPRequestHandler):
         return biscuits[nom].value if nom in biscuits else ""
 
     def _wifi_client(self) -> str | None:
-        """Wi-Fi du client connecte (cookie sesscli), ou None. Un jeton admin est refuse."""
-        return wifi_de_session_client(self._biscuit("sesscli"))
+        """Wi-Fi du client connecte (cookie sesscli), ou None.
+
+        Le jeton doit etre signe ET porter l'etiquette de session courante : un cookie
+        emis avant un changement de mot de passe (reinitialisation, regeneration admin,
+        suppression du compte) ne vaut plus rien. Sans cette comparaison, une
+        reinitialisation laissait la session ouverte valable jusqu'a 12 h.
+        """
+        sess = session_client(self._biscuit("sesscli"))
+        if not sess:
+            return None
+        nom, etiquette = sess
+        if core.tag_session_client(DB_CLIENT, nom) != etiquette:
+            return None
+        return nom
 
     def _client_autorise(self, nom_wifi: str) -> bool:
         """Le cookie client porte-t-il bien CE Wi-Fi ? Un jeton admin ne compte pas."""
@@ -2425,7 +2623,11 @@ class Portail(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         chemin = urlparse(self.path).path
-        if LIMITEUR.bloque(self._ip()):
+        # La reinitialisation reste joignable apres cinq mauvais mots de passe : sinon le
+        # client bloque 15 minutes ne pourrait pas demander d'aide. La demande a ses
+        # propres limites (core.creer_demande_reinit) et ne change aucun mot de passe.
+        reinit = chemin == "/client/reinit" or chemin.startswith("/client/reinit/")
+        if LIMITEUR.bloque(self._ip()) and not reinit:
             return self._envoyer(429, page_login("Adresse bloquée après trop d'essais."))
 
         if chemin == "/":
@@ -2696,11 +2898,14 @@ class Portail(BaseHTTPRequestHandler):
             fait = (requete.get("fait") or [""])[0]
             messages = {"regenere": "Nouveau mot de passe généré.",
                         "retire": "Mot de passe retiré.".replace(".", ""),
+                        "refusee": "Demande de réinitialisation refusée.",
+                        "deja": "Demande déjà traitée (ou introuvable).",
                         "refus": "Opération refusée : client inconnu."}
             return self._envoyer(200, page_comptes_clients(
                 core.comptes_clients(DB_CLIENT, (requete.get("zone") or [""])[0].strip()),
                 messages.get(fait, ""), fait == "refus",
-                (requete.get("zone") or [""])[0].strip()))
+                (requete.get("zone") or [""])[0].strip(),
+                core.demandes_reinit(DB_CLIENT)))
 
         if chemin == "/comptes/routeurs":
             # routeur MikroTik de chaque client, groupé par zone (même page protégée que
@@ -2726,6 +2931,37 @@ class Portail(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+
+        if chemin == "/client/reinit":
+            # Demande de reinitialisation : publique par necessite (le client a oublie son
+            # mot de passe), mais SANS effet sur le mot de passe. Seule une approbation
+            # depuis une session administrateur produit un lien utilisable.
+            requete = parse_qs(urlparse(self.path).query)
+            wifi = (requete.get("wifi") or [""])[0].strip().upper()
+            fiche = core.client_wifi(DB_CLIENT, wifi) if wifi else None
+            if not fiche:
+                return self._envoyer(404, _page("Client inconnu",
+                                                "<p>Ce Wi-Fi n'existe pas sur cette plateforme.</p>",
+                                                connecte=False))
+            fait = (requete.get("fait") or [""])[0].strip()[:160]
+            erreur = (requete.get("err") or [""])[0].strip()[:160]
+            if log:
+                log.info("page de reinitialisation demandee pour %s", fiche["nom_wifi"])
+            return self._envoyer(200, page_client_reinit(fiche, fait, erreur))
+
+        if chemin.startswith("/client/reinit/"):
+            # Lien a usage unique : le jeton vient de l'URL, jamais d'un cookie.
+            jeton = unquote(chemin[len("/client/reinit/"):]).strip()
+            infos = core.jeton_reinit_valide(DB_CLIENT, jeton)
+            if not infos:
+                if log:
+                    log.warning("lien de reinitialisation invalide depuis %s", self._ip())
+                return self._envoyer(410, page_lien_expire())
+            fiche = core.client_wifi(DB_CLIENT, infos["nom_wifi"])
+            if not fiche:
+                return self._envoyer(410, page_lien_expire())
+            minutes = max(1, (int(infos["expire_ts"]) - int(time.time())) // 60)
+            return self._envoyer(200, page_nouveau_mdp_reinit(fiche, jeton, minutes))
 
         if chemin.startswith("/client/"):
             if LIMITEUR_CODES.bloque(self._ip()):
@@ -2860,11 +3096,17 @@ class Portail(BaseHTTPRequestHandler):
         if longueur > 65536:
             return self._envoyer(413, page_login("Requête trop grosse."))
         brut = self.rfile.read(longueur) if longueur else b""   # toujours vider le corps
-        if LIMITEUR.bloque(ip):
+        chemin = urlparse(self.path).path
+        # meme exception que GET : demander une reinitialisation reste possible quand le
+        # limiteur a bloque l'adresse apres trop de mauvais mots de passe.
+        reinit = chemin == "/client/reinit" or chemin.startswith("/client/reinit/")
+        if LIMITEUR.bloque(ip) and not reinit:
             return self._envoyer(429, page_login("Adresse bloquée après trop d'essais."),
                                  {"Connection": "close"})
-        chemin = urlparse(self.path).path
         donnees = parse_qs(brut.decode("utf-8", "replace"))
+        if chemin.startswith("/api/"):
+            # API machine : le corps JSON est lu par _api, pas les formulaires
+            return self._api(chemin, brut)
         if chemin == "/login":
             return self._post_login(ip, donnees)
         if chemin == "/client/nouveau":
@@ -2873,6 +3115,10 @@ class Portail(BaseHTTPRequestHandler):
             return self._post_routeur(donnees)
         if chemin == "/client/login":
             return self._post_client_login(donnees)
+        if chemin == "/client/reinit":
+            return self._post_demande_reinit(donnees)
+        if chemin.startswith("/client/reinit/"):
+            return self._post_nouveau_mdp_reinit(chemin, donnees)
         if chemin == "/comptes":
             return self._post_comptes(donnees)
         if chemin == "/comptes/routeurs":
@@ -2933,6 +3179,12 @@ class Portail(BaseHTTPRequestHandler):
         if LIMITEUR.bloque(ip):
             return self._envoyer(429, page_login("Trop d'essais : adresse bloquée 15 minutes."))
         mdp = self._champ(donnees, "mdp")
+        # verrou par COMPTE : cinq echecs bloquent ce client 15 minutes, meme depuis
+        # plusieurs adresses (le limiteur par IP ne voit qu'une adresse a la fois).
+        if action != "creer":
+            attente = core.blocage_compte_client(DB_CLIENT, wifi)
+            if attente:
+                return self._envoyer(429, page_compte_bloque(wifi, attente))
         # page de retour demandee par le lien /s/<code> : garde le client sur SON service
         suite = suite_client(self._champ(donnees, "suite"))
         retour = "" if suite == "/mon-espace" else f"&suite={quote(suite)}"
@@ -2960,25 +3212,97 @@ class Portail(BaseHTTPRequestHandler):
             ok, msg = core.definir_mot_de_passe_client(DB_CLIENT, wifi, mdp, par=f"client:{ip}")
             if not ok:
                 return self._rediriger(f"/client/login?wifi={wifi}{retour}&err={quote(msg)}")
+            core.reussite_connexion_client(DB_CLIENT, wifi)
             evts.publier("MOT_DE_PASSE_CLIENT", wifi, 0,
                          f"cree ({source}) | ip={ip}", bot_id="portail")
             if log:
                 log.info("mot de passe client cree pour %s (%s)", wifi, source)
         else:
             if not core.verifier_mot_de_passe_client(DB_CLIENT, wifi, mdp):
+                restants, blocage = core.echec_connexion_client(DB_CLIENT, wifi)
                 essais = LIMITEUR.echec(ip)
                 evts.acces_refuse("portail", f"client={wifi}",
-                                  f"mot de passe client incorrect ({essais}/5)")
+                                  f"mot de passe client incorrect ({essais}/5, "
+                                  f"compte {core.MAX_ECHECS_COMPTE - restants}/"
+                                  f"{core.MAX_ECHECS_COMPTE})")
+                if blocage:
+                    if log:
+                        log.warning("compte client %s bloque apres %s echecs depuis %s",
+                                    wifi, core.MAX_ECHECS_COMPTE, ip)
+                    return self._envoyer(429, page_compte_bloque(wifi, blocage))
                 if LIMITEUR.bloque(ip):
                     return self._envoyer(429, page_login(
                         "Trop d'essais : adresse bloquée 15 minutes."))
                 return self._rediriger(f"/client/login?wifi={wifi}{retour}"
-                                       f"&err=Mot de passe incorrect ({essais}/5).")
+                                       f"&err=Mot de passe incorrect ({essais}/5, "
+                                       f"compte : {restants} essai(s) restant(s)).")
             LIMITEUR.reussite(ip)
+            core.reussite_connexion_client(DB_CLIENT, wifi)
             evts.publier("CONNEXION_CLIENT", wifi, 0, f"ip={ip}", bot_id="portail")
             if log:
                 log.info("connexion client acceptee : %s depuis %s", wifi, ip)
         return self._rediriger(suite, jeton_client(wifi), "sesscli")
+
+    def _post_demande_reinit(self, donnees: dict) -> None:
+        """Client : cree une demande de reinitialisation. Aucun mot de passe n'est touche.
+
+        Le navigateur du client n'obtient ici qu'un droit de DEMANDER : la suite exige une
+        approbation depuis une session administrateur.
+        """
+        wifi = self._champ(donnees, "wifi").upper()
+        fiche = core.client_wifi(DB_CLIENT, wifi) if wifi else None
+        if not fiche:
+            return self._envoyer(404, _page("Client inconnu",
+                                            "<p>Ce Wi-Fi n'existe pas sur cette plateforme.</p>",
+                                            connecte=False))
+        ip = self._ip()
+        ok, msg, identifiant = core.creer_demande_reinit(DB_CLIENT, fiche["nom_wifi"], ip)
+        if ok:
+            # un evenement sur le bus : le bot de surveillance previent ses abonnes
+            evts.publier("DEMANDE_REINIT", fiche["nom_wifi"], 0,
+                         f"demande #{identifiant} | ip={ip}", bot_id="portail")
+            if log:
+                log.info("demande de reinitialisation #%s pour %s depuis %s",
+                         identifiant, fiche["nom_wifi"], ip)
+        elif log:
+            log.warning("demande de reinitialisation refusee pour %s depuis %s : %s",
+                        fiche["nom_wifi"], ip, msg)
+        parametre = "fait" if ok else "err"
+        return self._rediriger(f"/client/reinit?wifi={quote(fiche['nom_wifi'])}"
+                               f"&{parametre}={quote(msg)}")
+
+    def _post_nouveau_mdp_reinit(self, chemin: str, donnees: dict) -> None:
+        """Client : consomme le lien a usage unique et enregistre SON nouveau mot de passe."""
+        jeton = unquote(chemin[len("/client/reinit/"):]).strip()
+        infos = core.jeton_reinit_valide(DB_CLIENT, jeton)
+        if not infos:
+            return self._envoyer(410, page_lien_expire())
+        fiche = core.client_wifi(DB_CLIENT, infos["nom_wifi"]) or {"nom_wifi": infos["nom_wifi"]}
+        minutes = max(1, (int(infos["expire_ts"]) - int(time.time())) // 60)
+        mdp = self._champ(donnees, "mdp")
+        mdp2 = self._champ(donnees, "mdp2")
+        if len(mdp) < 8:
+            return self._envoyer(400, page_nouveau_mdp_reinit(
+                fiche, jeton, minutes, "8 caractères minimum."))
+        if mdp != mdp2:
+            return self._envoyer(400, page_nouveau_mdp_reinit(
+                fiche, jeton, minutes, "Les deux mots de passe ne correspondent pas."))
+        # validation faite : le jeton est consomme atomiquement AVANT l'ecriture
+        nom = core.consommer_jeton_reinit(DB_CLIENT, jeton)
+        if not nom:
+            return self._envoyer(410, page_lien_expire())
+        ip = self._ip()
+        ok, msg = core.definir_mot_de_passe_client(DB_CLIENT, nom, mdp, par=f"reinit:{ip}"[:40])
+        if not ok:
+            if log:
+                log.warning("reinitialisation de %s : ecriture refusee (%s)", nom, msg)
+            return self._envoyer(410, page_lien_expire())
+        evts.publier("MOT_DE_PASSE_CLIENT", nom, 0,
+                     f"reinitialise par lien | ip={ip}", bot_id="portail")
+        if log:
+            log.info("mot de passe client reinitialise par lien : %s depuis %s", nom, ip)
+        return self._rediriger(f"/client/login?wifi={quote(nom)}&fait=" + quote(
+            "Mot de passe réinitialisé : entrez-le pour vous connecter."))
 
     def _post_comptes(self, donnees: dict) -> None:
         """Administrateur : regenerer ou retirer le mot de passe d'un client."""
@@ -2986,6 +3310,40 @@ class Portail(BaseHTTPRequestHandler):
             return self._rediriger("/")
         action = self._champ(donnees, "action")
         wifi = self._champ(donnees, "wifi").upper()
+        if action in ("approuver_reinit", "refuser_reinit"):
+            try:
+                identifiant = int(self._champ(donnees, "id") or 0)
+            except ValueError:
+                identifiant = 0
+            if action == "refuser_reinit":
+                fait = core.refuser_demande_reinit(DB_CLIENT, identifiant,
+                                                   par=f"admin:{self._ip()}")
+                evts.publier("REINIT_REFUSEE", "", 0,
+                             f"demande #{identifiant} refusee | ip={self._ip()}",
+                             bot_id="portail")
+                if log:
+                    log.info("demande de reinitialisation #%s refusee (%s)", identifiant, fait)
+                return self._rediriger("/comptes?fait=refusee" if fait else "/comptes?fait=deja")
+            ok, msg, infos = core.approuver_demande_reinit(DB_CLIENT, identifiant,
+                                                           par=f"admin:{self._ip()}")
+            if not ok or not infos:
+                if log:
+                    log.info("demande de reinitialisation #%s non approuvee : %s",
+                             identifiant, msg)
+                return self._rediriger("/comptes?fait=deja")
+            evts.publier("REINIT_APPROUVEE", infos["nom_wifi"], 0,
+                         f"demande #{identifiant} approuvee | ip={self._ip()}",
+                         bot_id="portail")
+            if log:
+                log.info("lien de reinitialisation cree pour %s (demande #%s)",
+                         infos["nom_wifi"], identifiant)
+            # le jeton en clair n'existe que dans cette reponse : jamais en base, jamais
+            # dans le journal
+            lien = (f"{self._adresse_publique()}/client/reinit/"
+                    f"{quote(infos['jeton'], safe='')}")
+            expire_txt = datetime.fromtimestamp(infos["expire_ts"]).strftime("%d/%m/%Y %H:%M")
+            return self._envoyer(200, page_lien_reinit(lien, infos["nom_wifi"],
+                                                       expire_txt, msg))
         if action == "retirer":
             fait = core.supprimer_mot_de_passe_client(DB_CLIENT, wifi)
             evts.publier("MOT_DE_PASSE_CLIENT", wifi, 0,
@@ -3162,25 +3520,148 @@ class Portail(BaseHTTPRequestHandler):
                                    else f"/vendeur/{cible}?err=1")
         return self._rediriger(f"/vendeur/{cible}")
 
-    def _api(self, chemin: str) -> None:
+    def _api(self, chemin: str, corps: bytes = b"") -> None:
+        """API machine : chaque agent ne recoit que SON perimetre et que ses droits.
+
+        Le jeton nomme porte `portee` (tous, WIFI:<NOM>, ZONE:<ZONE>) et `droits`
+        (lecture, plus `reinitialiser` s'il est demande). Les fiches rendues sont
+        publiques : jamais un mot de passe vendeur ni un code d'acces. Une session
+        administrateur ouverte dans le navigateur garde l'acces complet.
+        """
         jeton_api = self.headers.get("X-Api-Token", "")
-        autorise = bool(API_TOKEN) and hmac.compare_digest(jeton_api, API_TOKEN)
-        if not autorise and jeton_api:
-            # jeton nomme en base : expiration et revocation gerees par core.jetons_api
-            autorise = core.verifier_jeton_api(DB_CLIENT, jeton_api) is not None
-        if not autorise and not self._session():
+        fiche = None
+        if jeton_api and API_TOKEN and hmac.compare_digest(jeton_api, API_TOKEN):
+            # jeton historique du .env : lecture seule, comme un jeton nomme sans droits.
+            # Reinitialiser exige un jeton nomme qui porte ce droit explicitement.
+            fiche = {"nom": "env", "portee": "",
+                     "droits": ",".join(sorted(core.DROITS_API_LECTURE))}
+        if fiche is None and jeton_api:
+            fiche = core.verifier_jeton_api(DB_CLIENT, jeton_api)
+        if fiche is None and self._session():
+            fiche = {"nom": "session", "portee": "",
+                     "droits": ",".join(sorted(core.DROITS_API))}
+        if fiche is None:
             if log:
                 log.warning("API refusee (non authentifiee) depuis %s : %s", self._ip(), chemin)
             return self._json(401, {"erreur": "authentification requise"})
+
+        droits = core.droits_jeton(fiche)
+        perimetre = core.perimetre_clients(DB_CLIENT, fiche.get("portee", ""))
+
+        def refuse(droit: str) -> bool:
+            """Refuse si le droit manque : un agent n'herite jamais d'un droit implicite."""
+            if droit in droits:
+                return False
+            self._json(403, {"erreur": f"droit « {droit} » absent pour ce jeton",
+                             "jeton": fiche["nom"]})
+            return True
+
+        def lecture() -> bool:
+            if self.command in ("GET", "HEAD"):
+                return True
+            self._json(405, {"erreur": "methode non autorisee sur cette route"})
+            return False
+
         if chemin == "/api/etat":
-            return self._json(200, {"bots": etat_bots(), "vendeurs": core.fiches_tous(DB_CLIENT),
+            if refuse("etat") or not lecture():
+                return
+            vendeurs = core.vendeurs_du_perimetre(DB_CLIENT, perimetre)
+            return self._json(200, {"bots": etat_bots(), "vendeurs": vendeurs,
+                                    "clients": len(perimetre) if perimetre is not None
+                                    else len(core.lignes_clients_wifi(DB_CLIENT)),
+                                    "perimetre": fiche.get("portee", ""),
                                     "heure": datetime.now().isoformat(timespec="seconds")})
         if chemin == "/api/vendeurs":
-            return self._json(200, {"vendeurs": core.fiches_tous(DB_CLIENT)})
+            if refuse("vendeurs") or not lecture():
+                return
+            return self._json(200, {"vendeurs": core.vendeurs_du_perimetre(DB_CLIENT, perimetre),
+                                    "perimetre": fiche.get("portee", "")})
         if chemin == "/api/agents":
-            return self._json(200, {"agents": etat_agents(), "zones": core.zones(DB_CLIENT)})
+            if refuse("agents") or not lecture():
+                return
+            zones = sorted({(c["ville"] or "").upper()
+                            for c in core.lignes_clients_wifi(DB_CLIENT)
+                            if c["ville"] and (perimetre is None or c["nom_wifi"] in perimetre)})
+            return self._json(200, {"agents": etat_agents(), "zones": zones})
         if chemin == "/api/approbations":
+            # actions globales (suppressions, messages) : hors perimetre client
+            if refuse("approbations") or not lecture():
+                return
+            if perimetre is not None:
+                return self._json(403, {"erreur": "route globale : jeton non perimetre"})
             return self._json(200, {"en_attente": core.approbations(DB_CLIENT)})
+        if chemin == "/api/historique":
+            if refuse("historique") or not lecture():
+                return
+            return self._json(200, {"vendeurs": core.historique_vendeurs(DB_CLIENT, perimetre),
+                                    "perimetre": fiche.get("portee", "")})
+        if chemin == "/api/rang":
+            if refuse("rang") or not lecture():
+                return
+            return self._json(200, {**core.classement_agents(DB_CLIENT, perimetre),
+                                    "perimetre": fiche.get("portee", "")})
+        if chemin == "/api/zones":
+            if refuse("zones") or not lecture():
+                return
+            return self._json(200, {"zones": core.zones_du_perimetre(DB_CLIENT, perimetre),
+                                    "perimetre": fiche.get("portee", "")})
+        if chemin == "/api/reinitialiser":
+            if self.command != "POST":
+                return self._json(405, {"erreur": "POST attendu"})
+            if refuse("reinitialiser"):
+                return
+            try:
+                charge = json.loads(corps.decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                return self._json(400, {"erreur": "JSON invalide"})
+            if not isinstance(charge, dict):
+                charge = {}
+            try:
+                ident_approbation = int(charge.get("approbation") or 0)
+            except (TypeError, ValueError):
+                ident_approbation = 0
+            cible = str(charge.get("client") or "").strip()
+            if not ident_approbation:
+                # Aucun reset sans un ✅ humain : le jeton seul ne suffit pas.
+                return self._json(428, {
+                    "erreur": "validation humaine requise : joindre l'identifiant de "
+                              "l'approbation REINITIALISER_CLIENT validée",
+                    "comment": "demander via le bot, valider dans ⏳ Validations, puis "
+                               "rappeler cette route avec {\"client\", \"approbation\"}"})
+            if perimetre is not None:
+                if not perimetre:
+                    return self._json(403, {"erreur": "perimetre sans client"})
+                if cible and core.normaliser(cible, 24) not in perimetre:
+                    return self._json(403, {"erreur": "client hors de votre perimetre"})
+                if not cible:
+                    if len(perimetre) != 1:
+                        return self._json(400, {"erreur": "client requis : plusieurs clients "
+                                                          "dans ce perimetre"})
+                    cible = perimetre[0]
+            if not cible:
+                return self._json(400, {"erreur": "client requis"})
+            fiche_client = core.client_wifi(DB_CLIENT, cible)
+            if not fiche_client:
+                return self._json(404, {"erreur": "client inconnu"})
+            nom = fiche_client["nom_wifi"]
+            ok, msg, infos = core.reinitialiser_sous_approbation(
+                DB_CLIENT, ident_approbation, nom, ip=self._ip(), par=f"agent:{fiche['nom']}",
+                limite_ip=False)
+            if not ok or not infos:
+                return self._json(409, {"erreur": msg})
+            lien = (f"{self._adresse_publique()}/client/reinit/"
+                    f"{quote(infos['jeton'], safe='')}")
+            evts.publier("REINIT_APPROUVEE", nom, 0,
+                         f"approbation #{ident_approbation} appliquee par l'agent "
+                         f"{fiche['nom']} | ip={self._ip()}", bot_id="portail")
+            if log:
+                log.info("lien de reinitialisation cree pour %s (approbation #%s, agent %s)",
+                         nom, ident_approbation, fiche["nom"])
+            return self._json(200, {
+                "client": nom,
+                "lien": lien,
+                "expire_le": datetime.fromtimestamp(infos["expire_ts"]).isoformat(timespec="seconds"),
+                "message": "Lien a usage unique valable 15 minutes : transmettez-le au client."})
         return self._json(404, {"erreur": "route inconnue"})
 
 

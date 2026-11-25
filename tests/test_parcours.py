@@ -111,8 +111,9 @@ async def main() -> int:
 
     q = await clic("menu")
     verifie("menu principal s'affiche",
-            "Vendeurs" in q.dernier_texte and len(boutons(q.dernier_clavier)) == 7
-            and "rep:demander" in boutons(q.dernier_clavier))
+            "Vendeurs" in q.dernier_texte and len(boutons(q.dernier_clavier)) == 10
+            and "rep:demander" in boutons(q.dernier_clavier)
+            and "reset:demander" in boutons(q.dernier_clavier))
 
     q = await clic("v:menu")
     verifie("menu vendeurs", "v:new" in boutons(q.dernier_clavier))

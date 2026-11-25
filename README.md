@@ -80,16 +80,41 @@ Chaque fichier de `tests\` est autonome (code 0 = tout vert) :
 
     for f in tests\test_*.py; do .venv\Scripts\python.exe $f || break; done
 
+### Vérifications « aucun modèle de langage » (référentiel, points 1 à 7)
+
+    grep -rn "TOKEN" --include="*.py" . | grep -v ".venv"   # des noms lus depuis .env, aucune valeur
+    grep -rEn "[0-9]{8,10}:[A-Za-z0-9_-]{30,}" --include="*.py" .   # aucun jeton en dur (vide)
+    .venv\Scripts\python.exe tests\test_core.py
+    .venv\Scripts\python.exe tests\test_espace_client.py
+    .venv\Scripts\python.exe tests\test_arborescence.py
+
+`.env` est ignoré par Git (`.gitignore`) et absent de l'index : les secrets ne sont pas
+versionnés. Les trois tests prouvent la normalisation des champs, le rejet des écritures
+invalides et l'isolation par vendeur/service. **pytest n'est pas utilisé** : chaque test est un
+script autonome, lancé avec le python du venv (code 0 = vert).
+
+## Audit des failles (outil, lecture seule)
+
+    .venv\Scripts\python.exe audit_failles.py          # constats, code 1 si au moins un
+    .venv\Scripts\python.exe audit_failles.py --json
+
+Trois constats, tous prouvables : secret en clair dans le code (motif de jeton ; la valeur n'est
+jamais recopiée dans le rapport), ACL Windows trop large sur `.env` / `*.db` (via `icacls`, pas via
+le mode POSIX), socket en écoute hors boucle locale sur un port du projet. **Aucune correction
+automatique** : sous Windows, `os.chmod(0o600)` ne touche pas l'ACL — le mode reste `0o666` — donc
+un correcteur qui l'applique annonce « résolu » sans rien changer. Journal : `logs/audit-securite.log`
+et événement `AUDIT_SECURITE` sur le bus. Couvert par `tests\test_audit_failles.py`.
+
 ## Points de vigilance
 
 1. **Un seul process par jeton Telegram.** Deux instances qui font `getUpdates` se renvoient des
    `409 Conflict` et des messages se perdent. `verrou.py` bloque la deuxième instance locale
    (fichier `.lock` + pid vivant) ; un poller distant, lui, ne peut pas être bloqué : il faut
    l'arrêter ou régénérer le jeton dans @BotFather.
-2. **`config.py` contient les jetons** : ne pas le versionner, ne pas le copier sur un dépôt.
+2. **`config.py` lit les jetons depuis `.env`** (aucune valeur en dur dans le code) : ne pas
+   versionner `.env`, ne pas le copier sur un dépôt ; ACL restreinte (voir « Durcissement »).
    Pour restreindre l'usage, remplir `ADMIN_IDS`.
-3. Le service de surveillance n'écoute que sur la machine (`0.0.0.0:8099` côté code, à restreindre
-   à `127.0.0.1` si les bots restent locaux).
+3. Le service de surveillance n'écoute que sur la machine (`127.0.0.1:8099` par défaut ; `WIFIBOT_BIND` pour ouvrir explicitement, à ne faire que derrière un reverse proxy TLS).
 4. Un bot client = une base `*.db` ; pour un autre client, dupliquer le dossier et changer
    `BOT_ID`, `BOT_LABEL`, `TOKEN_CLIENT` et `DB_CLIENT`.
 
@@ -125,8 +150,14 @@ Variables : `BOT_TOKEN`, `SURVEILLANCE_TOKEN`, `BOT_ID`, `BOT_LABEL`, `ADMIN_IDS
 ## Application sur le téléphone du client (PWA)
 
 Le portail est une application installable : depuis Chrome (Android) ou Safari (iOS), le client
-ouvre son lien puis « Ajouter à l'écran d'accueil ». Il obtient une icône WifiBot qui s'ouvre en
-plein écran, sans barre d'adresse.
+ouvre son lien puis « Ajouter à l'écran d'accueil ». Il obtient une icône **Million Wifi**
+(`WIFIBOT_APP_CLIENT`) qui s'ouvre en plein écran, sans barre d'adresse.
+
+L'application **ne demande jamais l'adresse IP d'un routeur ni des identifiants Mikhmon** : le
+serveur, c'est l'adresse par laquelle la page a été ouverte. Faire saisir l'IP du MikroTik et un
+compte administrateur donnerait à chaque client les droits admin de son routeur (et ferait
+transiter ces identifiants par le navigateur, cf. #26). L'identification se fait par le lien
+`/s/<code>` ou par le nom du Wi-Fi + mot de passe, et cinq échecs bloquent le compte.
 
 - Trois routes **publiques** (le navigateur les demande hors session, elles ne portent aucune
   donnée) : `GET /manifest.webmanifest`, `GET /sw.js`, `GET /icone-192.png` / `GET /icone-512.png`
@@ -198,7 +229,9 @@ copie échoue, affiche « ✂️ Sélectionné — copie manuelle » au lieu de 
 
 Le client qui ouvre son lien arrive sur **sa** plateforme, jamais sur l'administration :
 `/client/login?wifi=<NOM>` puis `/mon-espace`. Son cookie de session (`sesscli`) est un jeton
-signé préfixé `client:` — il n'ouvre ni `/dashboard`, ni `/comptes`, ni la moindre page admin.
+signé préfixé `client:` qui porte aussi l'étiquette de session du compte
+(`client:<NOM>:<tag>`, voir plus bas) — il n'ouvre ni `/dashboard`, ni `/comptes`, ni la
+moindre page admin.
 
 Première visite, deux choix (`portail.page_client_login`) :
 
@@ -210,11 +243,51 @@ Première visite, deux choix (`portail.page_client_login`) :
 2. **créer un nouveau mot de passe** — 8 caractères minimum, confirmation identique exigée.
 
 Connexion : bon mot de passe → `/mon-espace` ; mauvais → « Mot de passe incorrect (n/5) », et au
-5e essai l'adresse est bloquée 15 minutes (même limiteur que l'admin).
+5e essai l'adresse est bloquée 15 minutes (même limiteur que l'admin). Depuis le verrou par
+compte (`tentatives_client`), cinq échecs bloquent aussi **le compte lui-même** 15 minutes : le
+blocage ne se contourne pas en changeant de réseau, et le bon mot de passe est refusé pendant le
+blocage. Un succès remet le compteur à zéro.
 
 `/mon-espace` ne rend que SES données (`portail.resume_client`) : ses vendeurs, groupés par zone,
 leurs tickets 30 j, leur vendu, leur solde. Aucun vendeur, aucun chiffre d'un autre Wi-Fi.
 `/client/logout` efface le cookie.
+
+### Réinitialisation sans ouvrir la session du client
+
+Le client qui a oublié son mot de passe n'a plus besoin de l'administrateur pour entrer dans
+son compte, et l'administrateur n'a plus besoin de « se connecter à sa place ». Trois étapes,
+aucune ne donne de privilège au navigateur du client :
+
+1. **Demande** — sur l'écran de connexion, « Mot de passe oublié ? » mène à
+   `GET /client/reinit?wifi=<NOM>` ; le bouton `POST /client/reinit` crée une demande
+   `en_attente` et **ne change aucun mot de passe**. La page reste joignable même quand le
+   limiteur a bloqué l'adresse après cinq mauvais mots de passe (sinon le client bloqué ne
+   pourrait pas demander d'aide) ; la demande a ses propres limites, par Wi-Fi
+   (`core.MAX_DEMANDES_HEURE`) et par IP (`core.MAX_DEMANDES_IP_HEURE`), et une demande en
+   attente n'est jamais dupliquée.
+2. **Approbation** — `GET /comptes` affiche les demandes en attente en tête de page.
+   « ✅ Approuver » (`core.approuver_demande_reinit`) rend un lien `/client/reinit/<jeton>`
+   affiché **une seule fois** (seule l'empreinte SHA-256 est stockée), valable 15 minutes ;
+   approuver de nouveau annule l'ancien lien. « ✕ Refuser » ne change rien. Chaque demande
+   publie `DEMANDE_REINIT` sur le bus : le bot de surveillance prévient ses abonnés.
+3. **Nouveau mot de passe** — le lien ouvre un formulaire (8 caractères minimum,
+   confirmation identique). Le jeton est consommé **atomiquement** (`core.consommer_jeton_reinit`,
+   `UPDATE ... WHERE statut = 'approuvee'`) avant l'écriture : un lien ne sert qu'une fois,
+   deux clics simultanés n'en laissent passer qu'un. L'ancien mot de passe est refusé
+   immédiatement et les autres clients ne bougent pas.
+
+Un jeton expiré, déjà utilisé, refusé ou inventé rend la **même** page 410 : rien à deviner.
+
+La réinitialisation **coupe aussi la session ouverte** : `comptes_client.session_tag` est
+renouvelée à chaque écriture de mot de passe (réinitialisation, « 🔁 Nouveau » de
+l'administrateur, suppression), et le cookie `sesscli` porte cette étiquette
+(`client:<NOM>:<tag>`). Un cookie émis avant le changement reste signé mais son étiquette ne
+correspond plus : `/mon-espace` et les liens `/s/<code>` renvoient vers la connexion. Les
+comptes créés avant l'ajout de la colonne ont une étiquette vide ; leur session reste valable
+jusqu'au prochain changement de mot de passe.
+
+Tous les bandeaux `_flash` échappent désormais leur texte : `err=` dans l'URL ne peut plus
+injecter de HTML (`/client/login?...&err=<script>` était réfléchi tel quel).
 
 **Le lien du client (`/s/<code>`) exige ce mot de passe.** Sans session client valide pour ce
 Wi-Fi, `/s/<code>`, `/s/<code>/vendeurs` et `/s/<code>/pdf` renvoient vers
@@ -591,12 +664,16 @@ service (son Wi-Fi, sa zone, ses vendeurs, ses tickets, ses totaux). Aucun accè
 service, aucune donnée d'identification vendeur (tablette / mot de passe).
 
 `PORTAL_URL` est l'adresse que reçoivent les vendeurs et les clients, elle doit donc être joignable
-depuis **leur** téléphone, pas depuis cette machine : `http://10.10.0.45:8100` sur le réseau local
-(la valeur en place), l'adresse publique derrière Caddy/Cloudflare pour un accès hors réseau.
-Garder `127.0.0.1` produit des liens qui ne s'ouvrent que sur ce poste — c'est l'erreur à ne pas
-refaire. L'accès administrateur, lui, peut passer par le réseau privé Tailscale
-(`tailscale serve --https=8444 http://127.0.0.1:8100` → `https://<machine>.<tailnet>.ts.net:8444`),
-qui n'expose rien sur Internet.
+depuis **leur** téléphone, pas depuis cette machine. Valeur en place :
+`https://koffi.tail431606.ts.net:8444`, servie par `tailscale serve --https=8444
+http://127.0.0.1:8100` — joignable de tout appareil du tailnet (le téléphone doit avoir Tailscale
+connecté), rien d'ouvert sur Internet.
+
+Ne pas y mettre l'adresse LAN : elle est distribuée en DHCP et change (`10.10.3.28` aujourd'hui,
+`10.10.0.45` la veille), ce qui rend d'un coup tous les liens déjà envoyés caducs. Si un accès
+public est nécessaire (clients hors tailnet), c'est un reverse proxy TLS (Caddy, Cloudflare Tunnel,
+VPS) qui fournit l'adresse, pas l'IP de la machine. Garder `127.0.0.1` produit des liens qui ne
+s'ouvrent que sur ce poste — c'est l'erreur à ne pas refaire.
 
 **Compte admin par client.** Le mot de passe admin vit dans la table `comptes_admin`, pas dans le
 `.env` du client :
@@ -816,9 +893,39 @@ Toute action sensible est **mise en attente** dans `approbations` :
     ✅ Valider  → core.decider_approbation(valider=True) puis core.appliquer_approbation
     ❌ Refuser  → statut refuse, aucune action, décision tracée (chat + date)
 
-Actions branchées : `SUPPRIMER_VENDEUR`, `MODIFIER_TARIF`.
+Actions branchées : `SUPPRIMER_VENDEUR`, `MODIFIER_TARIF`, `RELANCER_AGENT`, `CONTACTER_VENDEUR`,
+`RAPPORT_AGENTS`, `SYNCHRO_CLIENTS`, `REINITIALISER_CLIENT`.
 Rien n'est appliqué avant la validation ; une demande déjà traitée ne peut pas être rejouée.
 Le portail affiche les demandes en attente mais ne peut pas les valider.
+
+### Réinitialisation d'un client depuis Telegram
+
+    /reset WIFI_ALINO_0704963142
+      → approbation REINITIALISER_CLIENT en_attente : AUCUN mot de passe touché
+      → message « Validation requise » avec ✅ / ❌ dans ⏳ Validations
+      → ✅ par un administrateur connecté : le bot appelle l'API avec l'identifiant
+        de l'approbation ; le portail vérifie action, cible, statut « valide » et
+        non-usage, puis rend un lien de 15 minutes à usage unique
+      → le lien s'affiche dans le chat de l'administrateur ; le bot ne l'envoie pas au
+        client et ne voit jamais le mot de passe
+
+Garde-fous, chacun testé (`tests/test_bot_agents.py`, `tests/test_agents_api.py`) :
+
+- `/reset` ne fait que créer la demande ; sans ✅, le mot de passe reste valable ;
+- seul un administrateur connecté peut valider un `REINITIALISER_CLIENT` (un abonné du
+  bot voit le bouton mais reçoit un refus) ;
+- `POST /api/reinitialiser` **exige** `{"client", "approbation"}` : sans approbation → 428,
+  approbation non validée, d'un autre client, d'un autre type ou déjà consommée → 409 ;
+- l'approbation est consommée dans la même transaction que la création du lien : un
+  identifiant rejoué ne fabrique pas un second lien ;
+- le jeton du bot (`BOT_SURVEILLANCE`, droits `rang,zones,reinitialiser`) est le seul à
+  pouvoir appeler ces routes ; le jeton du `.env` reste en lecture seule ;
+- plafond de 3 demandes par Wi-Fi et par heure (la limite par IP ne s'applique pas à
+  l'agent local, qui vient toujours de 127.0.0.1).
+
+Autres commandes d'agent : `/rang` (classement clients/vendeurs), `/zones` (clients par
+zone), boutons `ag:rang` / `ag:zones` du menu. Elles lisent l'API avec le jeton d'agent,
+jamais la base directement (`agent_api.py`).
 
 ## Sessions : connexion, déconnexion, durée (plateforme)
 
@@ -1141,8 +1248,19 @@ mécanismes, un seul à la fois :
 relance en plus une brique morte toutes les 5 minutes au maximum (`DELAI_RELANCE`), mais il ne
 peut rien si lui-même n'est pas lancé : c'est le rôle du démarrage automatique.
 
+Chaque brique pose un verrou `.lock` avec son pid vivant : `monitor`, `orchestrateur`, `portail`,
+`bot_client`, `bot_surveillance`. Relancer le VBS alors que la pile tourne ne duplique donc rien :
+les cinq instances sortent avec le code 2 et « Une autre instance tourne deja (pid …) ». Vérifié
+en lançant le script installé une seconde fois : instantané des processus **identique au pid près**,
+un seul écouteur par port (8099, 8100), et le batch de copie des journaux s'exécute quand même
+(sceau ajouté), sans toucher aux services.
+
+Ne pas supprimer un `.lock` à la main tant que le pid est vivant : cela réautoriserait un doublon.
+`verrou.py` retire lui-même un verrou orphelin quand le pid est mort.
+
 Vérification réelle : arrêter toutes les briques, lancer **le script installé** (c'est exactement
-ce que fait Windows au logon), puis exiger 5 battements, portail 200 et 0 incident.
+ce que fait Windows au logon), puis exiger 5 battements, portail 200 et 0 incident. Le lancer une
+seconde fois doit rendre le même état (aucune brique ajoutée).
 
 ## Contrôle CIA (`/cia`)
 
@@ -1167,12 +1285,22 @@ c'est voulu, un refus est un signal, pas un score à cacher.
 Trois gestes qui se vérifient par commande, plus un test (`tests/test_durcissement.py`) :
 
     requirements.txt      versions épinglées (python-telegram-bot, httpx)
-    requirements.lock     inventaire exact de ce qui tourne (uv pip freeze)
-    sbom.json             liste des paquets installés + version (inventaire, pas un SBOM signé)
+    requirements.lock     versions + hachages sha256 (uv pip compile --generate-hashes)
+    sbom.json             inventaire des paquets installés (outils_sbom.py), pas un SBOM signé
     .env                  ACL sans héritage : Système, Administrateurs, le compte du service
 
-**Rotation du jeton d'API** (`PORTAL_API_TOKEN`) — il n'a ni scope ni expiration, donc il se
-renouvelle à la main :
+Installation vérifiée par hachage (aucun paquet ne peut être substitué en transit) :
+
+    uv pip install --require-hashes -r requirements.lock
+
+Régénérer l'inventaire après un changement de dépendance :
+
+    uv pip compile requirements.txt -c requirements.lock --generate-hashes -o requirements.lock
+    python outils_sbom.py
+
+**Jetons d'API** : les jetons nommés portent un périmètre et une échéance, et se révoquent
+(`jetons_api.py`). Le `PORTAL_API_TOKEN` du `.env` reste un jeton historique **en lecture
+seule** : il n'ouvre aucune écriture et ne peut pas réinitialiser un compte. Pour une rotation :
 
     1. generer   : python -c "import secrets;print(secrets.token_hex(32))"
     2. ecrire la nouvelle valeur dans .env (PORTAL_API_TOKEN=...)
@@ -1191,32 +1319,73 @@ compte du service » soit vraie, l'héritage doit être coupé :
 Les SID évitent les problèmes de nom de groupe localisé. Vérifier ensuite `icacls .env` : aucun
 `(I)` ne doit apparaître, et le service doit toujours lire le fichier.
 
-## Jetons d'API nommés (#15)
+## Jetons d'API nommés, périmètre et droits des agents (#15)
 
-`PORTAL_API_TOKEN` reste un jeton unique dans le `.env`. Pour un jeton par usage, avec échéance
-et révocation, il y a la table `jetons_api` (empreinte PBKDF2 stockée, jamais le jeton) :
+`PORTAL_API_TOKEN` reste un jeton unique dans le `.env`. Pour un jeton par usage, avec échéance,
+périmètre et révocation, il y a la table `jetons_api` (empreinte PBKDF2 stockée, jamais le jeton) :
 
     python jetons_api.py lister
-    python jetons_api.py creer <nom> [jours]      # le jeton s'affiche UNE fois
+    python jetons_api.py creer <nom> [jours] [--portee WIFI:<NOM>|ZONE:<ZONE>] [--droits ...]
     python jetons_api.py revoquer <nom>
 
-Le portail accepte indifféremment le jeton du `.env` ou un jeton nommé non expiré
-(`core.verifier_jeton_api`). Un jeton expiré ou révoqué renvoie 401 sans redémarrage.
-La portée reste en lecture seule : aucune route d'API n'écrit.
+Chaque jeton porte désormais deux choses :
+
+- une **portée** : vide = tous les clients, `WIFI:<NOM>` = un seul client, `ZONE:<ZONE>` = une
+  ville. Une portée qui ne correspond à rien rend une liste vide, jamais l'ensemble : une faute
+  de frappe ferme l'accès ;
+- des **droits explicites** parmi `etat`, `vendeurs`, `agents`, `approbations`, `historique`,
+  `rang`, `zones`, `reinitialiser`. Sans `--droits`, le jeton est en **lecture seule** — le jeton
+  du `.env` aussi. `reinitialiser` ne s'hérite jamais : il se demande nommément.
+
+Ce que chaque agent reçoit (en-tête `X-Api-Token`) :
+
+| Route | Droit | Contenu rendu |
+| --- | --- | --- |
+| `GET /api/etat` | `etat` | briques + vendeurs publics de SON périmètre |
+| `GET /api/vendeurs` | `vendeurs` | fiches publiques (jamais mot de passe ni code d'accès) |
+| `GET /api/historique` | `historique` | ventes cumulées par vendeur de son périmètre |
+| `GET /api/rang` | `rang` | classement clients/vendeurs de son périmètre |
+| `GET /api/zones` | `zones` | clients groupés par zone, de son périmètre |
+| `GET /api/agents` | `agents` | santé des agents + zones de son périmètre |
+| `GET /api/approbations` | `approbations` | actions en attente (route globale seulement) |
+| `POST /api/reinitialiser` | `reinitialiser` | lien à usage unique, jamais un mot de passe |
+
+`core.CHAMPS_VENDEUR_PUBLICS` est la liste blanche des champs : `mot_de_passe`, `code_acces`,
+`mdp_chiffre` et `mdp_illisible` ne sortent jamais par l'API. `POST /api/reinitialiser` prend
+`{"client": "<NOM>"}` (facultatif si le périmètre ne contient qu'un client), crée puis approuve
+la demande et rend `{"client", "lien", "expire_le"}` : lien de 15 minutes, usage unique. L'agent
+le transmet au client ; il n'ouvre aucune session et ne connaît jamais le mot de passe.
+Pièces : `core.perimetre_clients`, `core.droits_jeton`, `core.historique_vendeurs`,
+`core.classement_agents`, `core.zones_du_perimetre`, `tests/test_agents_api.py`.
+
+Un jeton expiré ou révoqué renvoie 401 sans redémarrage du portail.
 
 ## Scellement des journaux (#32)
 
 Un journal local reste modifiable par un compte qui a accès au dossier. On ne peut pas
 l'empêcher sans destination externe, mais on peut le **détecter** :
 
-    python scellement.py sceller     # empreintes + HMAC de logs/*.log -> monitor.db
+    python scellement.py sceller     # empreintes + tailles + HMAC de logs/*.log -> monitor.db
     python scellement.py verifier    # code 0 intact, 1 modification detectee
+    python scellement.py copie <dest>        # copie horodatee + son sceau (OneDrive, VPS…)
+    python scellement.py verifier-copie <dest>
+
+Un journal vivant grandit : c'est normal et signalé comme tel (« croissance normale : +N octets »),
+pas comme une falsification. La vérification recalcule l'empreinte des octets scellés ; si elle
+est identique, seul un ajout a eu lieu. Une réécriture ou une troncature change ces octets et
+reste un « MODIFICATION DETECTEE ». Limite assumée : un ajout forgé est indiscernable d'une ligne
+écrite par le service — d'où la copie quotidienne hors du poste, qui fige l'état à une date.
 
 Le scellement vit dans `monitor.db` (autre fichier, autre base) : retoucher un journal après
-coup rend la signature différente et nomme le fichier touché, ajouté ou disparu. Une tâche
-quotidienne `scellement` peut être créée avec `schtasks`. La **copie hors du poste** reste à
-faire : elle demande une destination (VPS ou tunnel), donc ce point n'est que partiellement
-couvert et le README ne prétend pas le contraire.
+coup rend la signature différente et nomme le fichier touché, ajouté ou disparu. La tâche
+quotidienne `WifiBot-copie-journaux` (3 h 10) lance `scellement.py copie` vers
+`%USERPROFILE%\OneDrive\WifiBot\journaux` puis `sceller` — vérifiable par
+`schtasks /Query /TN WifiBot-copie-journaux`. Au logon, `WifiBot.vbs` relance la même
+copie en mode `copie-quotidienne` : elle ne recopie pas si la dernière a moins de 20 h,
+donc un poste éteint à 3 h 10 rattrape au premier login, sans empiler une copie par
+ouverture de session. Une copie conservée avec son `sceau.json` peut être
+contrôlée plus tard (`verifier-copie`). Limite assumée : la copie cloud reste accessible au même
+compte Windows ; une destination hors de ce compte (VPS, autre utilisateur) fermerait le point.
 
 ## Rôles : deux identités, pas plus (#14)
 
@@ -1225,6 +1394,11 @@ d'un client). `jeton_admin_valide()` exige **à la fois** une signature valide e
 `admin` : un jeton client — pourtant signé par la même clé — n'ouvre ni le tableau de bord, ni
 `/comptes`, ni `/api`. C'est ce contrôle qui manquait avant le test : la signature prouve
 l'origine d'un jeton, jamais son rôle.
+
+Le troisième type d'appelant est le **bot** : il ne reçoit pas la session de l'administrateur,
+mais un jeton nommé borné (`rang,zones,reinitialiser`) et un refus de toute autre route. Il ne
+peut pas réinitialiser de lui-même : il lui faut l'identifiant d'une approbation validée par un
+administrateur connecté (`POST /api/reinitialiser` sans approbation → 428).
 
 ## Convention de commit (plusieurs agents sur le même dossier)
 

@@ -10,12 +10,32 @@ aux abonnes. Un evenement perdu (service arrete) ne doit jamais casser l'appelan
 from __future__ import annotations
 
 import logging
+import sys
 
 import httpx
 
 import config
 
 journal_log = logging.getLogger("wifi.evts")
+
+URL_AU_CHARGEMENT = config.MONITOR_URL
+
+
+def _contexte_de_test() -> bool:
+    """Vrai pour un script `tests/test_*.py` qui n'a pas choisi son propre service.
+
+    Un test ecrit dans SES bases et SES journaux ; publier sur le bus REEL laisse de faux
+    ACCES_AUTORISE / VENDEUR_CREE dans monitor.db, et le bot de surveillance les relaie
+    aux abonnes. Un test qui eprouve vraiment le bus pointe `config.MONITOR_URL` vers son
+    propre serveur : la valeur differe alors de celle chargee ici, et la publication passe.
+    """
+    chemin = (sys.argv[0] if sys.argv else "").replace("\\", "/").rstrip("/")
+    morceaux = chemin.split("/")
+    if not (len(morceaux) >= 2 and morceaux[-2] == "tests"
+            and morceaux[-1].startswith("test_")):
+        return False
+    return config.MONITOR_URL == URL_AU_CHARGEMENT
+
 
 CHOIX = ("ACCES_REFUSE", "ACCES_AUTORISE", "SESSION_OUVERTE", "SESSION_FERMEE",
          "CODE_GENERE", "CODE_VENDU", "COMPTE_ADMIN")
@@ -29,6 +49,9 @@ def _poster(action: str, vendeur: str = "", montant: float = 0.0, detail: str = 
     traitement qu'il attribue (`{"ok": true, "id": N}`). Un service arrete rend
     (False, None) : aucune brique ne doit en souffrir.
     """
+    if _contexte_de_test():
+        journal_log.debug("evenement %s non publie : contexte de test", action)
+        return False, None
     try:
         reponse = httpx.post(f"{config.MONITOR_URL}/event",
                              json={"bot_id": bot_id or config.BOT_ID, "action": action,

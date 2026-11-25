@@ -26,9 +26,28 @@ def _vivant(pid: int) -> bool:
     return True
 
 
+def _ecrire_exclusif(chemin: Path) -> bool:
+    """Cree le verrou en une seule operation (O_EXCL) : pas de fenetre entre test et ecriture."""
+    try:
+        poignee = os.open(str(chemin), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except (FileExistsError, OSError):
+        return False
+    try:
+        os.write(poignee, str(os.getpid()).encode())
+    finally:
+        os.close(poignee)
+    return True
+
+
 def prendre_verrou(chemin: Path) -> Path:
-    """Prend le verrou ou arrete le programme si une autre instance tourne."""
-    if chemin.exists():
+    """Prend le verrou ou arrete le programme si une autre instance tourne.
+
+    L'acquisition est atomique (`O_CREAT|O_EXCL`) : deux lancements simultanes ne peuvent
+    pas reussir tous les deux. Un verrou dont le pid est mort est retire et l'essai repris.
+    """
+    for _ in range(3):
+        if _ecrire_exclusif(chemin):
+            return chemin
         try:
             pid = int(chemin.read_text(encoding="utf-8").strip() or 0)
         except (ValueError, OSError):
@@ -37,8 +56,12 @@ def prendre_verrou(chemin: Path) -> Path:
             print(f"Une autre instance tourne deja (pid {pid}) — verrou {chemin}", flush=True)
             sys.exit(2)
         print(f"Verrou orphelin (pid {pid}) supprime.", flush=True)
-    chemin.write_text(str(os.getpid()), encoding="utf-8")
-    return chemin
+        try:
+            chemin.unlink()
+        except OSError:
+            pass
+    print(f"Verrou impossible (course sur {chemin}) — arret.", flush=True)
+    sys.exit(2)
 
 
 def liberer(chemin: Path) -> None:

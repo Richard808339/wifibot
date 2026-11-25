@@ -150,6 +150,26 @@ async def main() -> int:
     verifie("tarifs delegues", "Coûts des tickets" in (u.callback_query.dernier_texte or ""),
             (u.callback_query.dernier_texte or "")[:80])
 
+    print("== listes et fiches vendeurs : administrateur seulement ==")
+    anciens = (config.AUTH_REQUISE, config.ADMIN_IDS)
+    config.AUTH_REQUISE, config.ADMIN_IDS = True, []
+    try:
+        u = Update(data="v:list")
+        await surv.on_bouton(u, None)
+        q = u.callback_query
+        texte = (q.dernier_texte if q else "") or ""
+        verifie("liste refusee sans admin", "administrateur" in texte
+                and not any(b and b.startswith("v:card:") for b in boutons(q.dernier_clavier if q else None)),
+                texte[:120])
+        u = Update(data="v:card:KOUASSI")
+        await surv.on_bouton(u, None)
+        q = u.callback_query
+        texte = (q.dernier_texte if q else "") or ""
+        verifie("fiche refusee sans admin", "administrateur" in texte and "Tickets vendus" not in texte,
+                texte[:160])
+    finally:
+        config.AUTH_REQUISE, config.ADMIN_IDS = anciens
+
     for f in (DB_CLIENT, DB_MONITOR):
         f.unlink(missing_ok=True)
     print()
