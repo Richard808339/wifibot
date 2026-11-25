@@ -1,0 +1,46 @@
+# Analyse de securite du code sans GitHub Advanced Security.
+# Le depot est prive : `security_and_analysis` est vide, donc CodeQL / code scanning
+# n'est pas disponible sur ce plan. Bandit analyse le code, pip-audit les dependances
+# verrouillees (requirements.lock porte versions + hachages sha256).
+name: Analyse securite Python
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Installer les scanners
+        run: pip install bandit==1.9.4 pip-audit==2.10.1
+
+      # Code de production : severite moyenne et plus = echec du job.
+      # Les TROIS familles acceptees portent un # nosec justifie a la ligne :
+      #   B608 - identifiant SQL fixe (tuple constant ou liste `autorises`), valeurs liees
+      #   B104 - ecoute sur 0.0.0.0 voulue (portail LAN/Tailscale, PORTAL_BIND dans .env)
+      #   B324 - sha1 conserve pour reproduire un ancien code d'acces (test seulement)
+      - name: Bandit - code de production (moyenne et plus)
+        run: bandit -r . -x ./.git,./.venv,./tests,./logs -ll
+
+      # Les tests manipulent volontairement des motifs dangereux (SQL concatene,
+      # appels subprocess vers icacls/netstat) : regles de test ignorees, reste strict.
+      - name: Bandit - tests (regles de test connues ignorees)
+        run: bandit -r tests -s B104,B310,B404,B603,B607,B110 -ll
+
+      - name: pip-audit - dependances verrouillees
+        run: pip-audit -r requirements.lock
