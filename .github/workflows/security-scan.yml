@@ -42,5 +42,8 @@ jobs:
       - name: Bandit - tests (regles de test connues ignorees)
         run: bandit -r tests -s B104,B310,B404,B603,B607,B110 -ll
 
-      - name: pip-audit - dependances verrouillees
-        run: pip-audit -r requirements.lock
+      # pip-audit resout les dependances declarees (et leur graphe transitif).
+      # requirements.lock n'est pas utilisable ici : uv l'ecrit avec des fins de ligne CRLF,
+      # et pip-audit refuse la continuation "\" suivie de \r sur Linux.
+      - name: pip-audit - dependances declarees
+        run: pip-audit -r requirements.txt
