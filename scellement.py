@@ -7,11 +7,15 @@ la base de surveillance (autre fichier, autre accès). Une réécriture ou une t
 journal postérieur au scellement apparaît à la vérification ; une simple croissance (le service
 qui écrit) est signalée comme normale, pas comme une falsification.
 
-    python scellement.py sceller      # a lancer une fois par jour (tache planifiee)
+    python scellement.py sceller      # a lancer une fois par jour (tache planifiee) : scelle
+                                      # et horodate le sceau (OpenTimestamps / Bitcoin)
     python scellement.py verifier     # 0 = intact, 1 = modification detectee
     python scellement.py copie <dest> # copie horodatee + sceau (OneDrive, VPS, cle USB)
     python scellement.py copie-quotidienne <dest>  # idem, sauf si deja fait < 20 h
     python scellement.py verifier-copie <dest>
+    python scellement.py sceaux            # etat des preuves OpenTimestamps
+    python scellement.py maj-sceaux        # reclame la preuve Bitcoin des sceaux en attente
+    python scellement.py horodater-sceaux  # horodate les sceaux ecrits sans preuve
 """
 from __future__ import annotations
 
@@ -28,6 +32,20 @@ from pathlib import Path
 import config
 
 ACTION = "SCELLEMENT_JOURNAUX"
+SCEAUX = config.BASE / "sceaux"      # sceaux horodates (fichiers immuables + preuve .ots)
+
+
+def _horodatage():
+    """Module d'horodatage OpenTimestamps, ou None s'il n'est pas installe.
+
+    Import tardif : scellement.py doit rester utilisable (et testable hors ligne) meme
+    sans la chaine OTS ; l'absence de preuve Bitcoin n'empeche pas le scellement local.
+    """
+    try:
+        import horodatage
+        return horodatage
+    except ImportError:
+        return None
 
 
 def _cle() -> bytes:
@@ -78,11 +96,46 @@ def signature(empreintes: dict[str, str]) -> str:
     return hmac.new(_cle(), charge.encode(), hashlib.sha256).hexdigest()
 
 
-def sceller(dossier: Path, db_monitor: Path) -> dict:
-    """Enregistre un scellement (empreintes + tailles + HMAC) dans la base de surveillance."""
-    empreintes = empreinte_journaux(Path(dossier))
-    detail = json.dumps({"hmac": signature(empreintes), "fichiers": empreintes,
-                         "tailles": tailles_journaux(Path(dossier)),
+def ecrire_sceau(sceau: dict, dossier: Path | None = None) -> Path:
+    """Ecrit un sceau sur disque, une fois pour toutes, et rend son chemin.
+
+    Le fichier est la piece a horodater : s'il etait reecrit, la preuve OpenTimestamps
+    designerait un contenu qui n'existe plus. D'ou le nom horodate et l'ouverture en
+    `xb` (echec plutot qu'ecrasement).
+    """
+    dossier = Path(dossier or SCEAUX)
+    dossier.mkdir(parents=True, exist_ok=True)
+    nom = "journaux-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(int(sceau.get("ts") or time.time())))
+    cible = dossier / f"{nom}.json"
+    suffixe = 1
+    while cible.exists():
+        suffixe += 1
+        cible = dossier / f"{nom}-{suffixe}.json"
+    charge = json.dumps(sceau, ensure_ascii=False, indent=2, sort_keys=True)
+    with open(cible, "xb") as flux:
+        flux.write(charge.encode("utf-8"))
+    return cible
+
+
+def dernier_sceau(dossier: Path | None = None) -> Path | None:
+    """Sceau le plus recent (le nom porte l'horodatage, l'ordre alphabetique suffit)."""
+    fichiers = sorted(Path(dossier or SCEAUX).glob("journaux-*.json"))
+    return fichiers[-1] if fichiers else None
+
+
+def sceller(dossier: Path, db_monitor: Path, horodater: bool = False) -> dict:
+    """Enregistre un scellement (empreintes + tailles + HMAC) dans la base de surveillance.
+
+    `horodater=True` ecrit en plus un sceau immuable dans `sceaux/` et envoie son
+    empreinte aux calendriers OpenTimestamps (preuve Bitcoin, cf. horodatage.py). Le
+    defaut reste False : les tests et les appels hors ligne ne doivent pas sortir sur
+    le reseau.
+    """
+    dossier = Path(dossier)
+    empreintes = empreinte_journaux(dossier)
+    tailles = tailles_journaux(dossier)
+    hmac = signature(empreintes)
+    detail = json.dumps({"hmac": hmac, "fichiers": empreintes, "tailles": tailles,
                          "nombre": len(empreintes)}, ensure_ascii=False)
     conn = sqlite3.connect(str(db_monitor))
     try:
@@ -92,7 +145,17 @@ def sceller(dossier: Path, db_monitor: Path) -> dict:
                          (int(time.time()), ACTION, detail))
     finally:
         conn.close()
-    return {"nombre": len(empreintes), "hmac": signature(empreintes)}
+    resultat = {"nombre": len(empreintes), "hmac": hmac}
+    if horodater:
+        sceau = {"prepare_le": time.strftime("%d/%m/%Y %H:%M"), "ts": int(time.time()),
+                 "source": str(dossier), "nombre": len(empreintes), "hmac": hmac,
+                 "fichiers": empreintes, "tailles": tailles}
+        chemin_sceau = ecrire_sceau(sceau)
+        resultat["sceau"] = str(chemin_sceau)
+        module = _horodatage()
+        if module is not None:
+            resultat["horodatage"] = module.horodater(chemin_sceau)
+    return resultat
 
 
 def dernier_scellement(db_monitor: Path) -> dict | None:
@@ -152,9 +215,47 @@ def verifier(dossier: Path, db_monitor: Path) -> dict:
     ajoutes = [nom for nom in maintenant if nom not in avant]
     disparus = [nom for nom in avant if nom not in maintenant]
     signature_changee = signature(maintenant) != scelle.get("hmac")
-    return {"scelle": True, "intact": not (modifies or disparus), "modifies": modifies,
-            "grandis": grandis, "ajoutes": ajoutes, "disparus": disparus,
-            "signature_changee": signature_changee, "scelle_le": scelle.get("ts")}
+    resultat = {"scelle": True, "intact": not (modifies or disparus), "modifies": modifies,
+                "grandis": grandis, "ajoutes": ajoutes, "disparus": disparus,
+                "signature_changee": signature_changee, "scelle_le": scelle.get("ts")}
+    module, sceau = _horodatage(), dernier_sceau()
+    if module is not None and sceau is not None:
+        resultat["horodatage"] = module.etat(sceau)     # lecture seule, hors ligne
+    return resultat
+
+
+def etat_sceaux(dossier: Path | None = None) -> list[dict]:
+    """Etat OpenTimestamps de chaque sceau ecrit (sans reseau)."""
+    module = _horodatage()
+    if module is None:
+        return []
+    return [module.etat(sceau) for sceau in sorted(Path(dossier or SCEAUX).glob("journaux-*.json"))]
+
+
+def horodater_sceaux(dossier: Path | None = None) -> list[dict]:
+    """Horodate les sceaux deja ecrits qui n'ont pas de preuve (rattrapage apres coup)."""
+    module = _horodatage()
+    if module is None:
+        return []
+    sortie = []
+    for sceau in sorted(Path(dossier or SCEAUX).glob("journaux-*.json")):
+        if module.preuve(sceau).exists():
+            continue
+        sortie.append({"sceau": str(sceau), **module.horodater(sceau)})
+    return sortie
+
+
+def mettre_a_jour_sceaux(dossier: Path | None = None) -> list[dict]:
+    """Reclame la preuve Bitcoin pour tous les sceaux en attente."""
+    module = _horodatage()
+    if module is None:
+        return []
+    sortie = []
+    for sceau in sorted(Path(dossier or SCEAUX).glob("journaux-*.json")):
+        if not module.preuve(sceau).exists():
+            continue
+        sortie.append({"sceau": str(sceau), **module.mettre_a_jour(sceau)})
+    return sortie
 
 
 def copier(dossier: Path, destination: Path) -> dict:
@@ -222,12 +323,71 @@ def verifier_copie(cible: Path) -> dict:
             "signature_valide": signature(maintenant) == sceau.get("hmac")}
 
 
+def _afficher_horodatage(etat_ots: dict | None) -> None:
+    """Resume lisible de l'etat OpenTimestamps du dernier sceau."""
+    if not etat_ots:
+        return
+    statut = etat_ots.get("statut", "?")
+    if statut == "absente":
+        print("horodatage : aucune preuve (sceau non horodate) — python scellement.py horodater-sceaux")
+        return
+    blocs = ", ".join(str(b) for b in etat_ots.get("blocs") or []) or "en attente de bloc"
+    print(f"horodatage : {statut} — {blocs}")
+    if etat_ots.get("correspond") is False:
+        print("  attention : le sceau ne correspond plus a la preuve horodatee")
+
+
 def main(argv: list[str]) -> int:
     action = (argv[1] if len(argv) > 1 else "verifier").lower()
     dossier = config.BASE / "logs"
     if action == "sceller":
-        resultat = sceller(dossier, config.DB_MONITOR)
+        resultat = sceller(dossier, config.DB_MONITOR, horodater=True)
         print(f"scellement : {resultat['nombre']} journal(aux), signature {resultat['hmac'][:16]}…")
+        if resultat.get("sceau"):
+            print(f"sceau immuable : {resultat['sceau']}")
+        ots = resultat.get("horodatage")
+        if ots is None:
+            print("horodatage : module absent — scellement local seul")
+        elif ots.get("ok"):
+            calendriers = ", ".join(u.split("//")[-1] for u in ots.get("calendriers") or [])
+            print(f"horodatage : {ots.get('statut')} ({ots['preuve']})")
+            if calendriers:
+                print(f"  calendriers : {calendriers}")
+            print("  la preuve Bitcoin arrive en quelques heures : python scellement.py maj-sceaux")
+        else:
+            print(f"horodatage ECHEC : {ots.get('erreur')} — sceau conserve, rattrapage : "
+                  "python scellement.py horodater-sceaux")
+        return 0
+    if action in ("sceaux", "etat-sceaux"):
+        if _horodatage() is None:
+            print("module horodatage absent : aucune preuve OpenTimestamps exploitable")
+            return 2
+        lignes = etat_sceaux()
+        if not lignes:
+            print(f"aucun sceau dans {SCEAUX}")
+            return 2
+        for ligne in lignes:
+            blocs = ", ".join(str(b) for b in ligne["blocs"]) or "-"
+            print(f"{Path(ligne['fichier']).name}  {ligne['statut']:<12} blocs {blocs:<10} "
+                  f"{'fichier modifie' if ligne['correspond'] is False else ''}")
+        return 0
+    if action == "horodater-sceaux":
+        resultats = horodater_sceaux()
+        if not resultats:
+            print("rien a horodater (module absent, ou tous les sceaux ont deja une preuve)")
+            return 0
+        for ligne in resultats:
+            print(f"{Path(ligne['sceau']).name} : "
+                  f"{ligne.get('statut', 'echec')} {ligne.get('erreur', '')}".rstrip())
+        return 0
+    if action == "maj-sceaux":
+        resultats = mettre_a_jour_sceaux()
+        if not resultats:
+            print("aucune preuve a mettre a jour")
+            return 0
+        for ligne in resultats:
+            blocs = ", ".join(str(b) for b in ligne.get("blocs") or []) or "-"
+            print(f"{Path(ligne['sceau']).name} : {ligne.get('statut', '?')} blocs {blocs}")
         return 0
     if action == "verifier":
         etat = verifier(dossier, config.DB_MONITOR)
@@ -241,6 +401,7 @@ def main(argv: list[str]) -> int:
                     print(f"  {nom} : +{octets} octets")
             else:
                 print("journaux intacts depuis le dernier scellement")
+            _afficher_horodatage(etat.get("horodatage"))
             return 0
         print("MODIFICATION DETECTEE (reecriture ou troncature)")
         for nom in etat["modifies"]:

@@ -22,3 +22,6 @@ deploy/*.local
 
 # Journaux des tests
 tests/_journaux_tests/
+
+# Sceaux horodates et preuves .ots (donnees locales, recopiees vers OneDrive)
+sceaux/

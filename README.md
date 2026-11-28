@@ -1369,6 +1369,9 @@ l'empêcher sans destination externe, mais on peut le **détecter** :
     python scellement.py verifier    # code 0 intact, 1 modification detectee
     python scellement.py copie <dest>        # copie horodatee + son sceau (OneDrive, VPS…)
     python scellement.py verifier-copie <dest>
+    python scellement.py sceaux              # etat des preuves Bitcoin (OpenTimestamps)
+    python scellement.py maj-sceaux         # reclame l'ancrage Bitcoin des preuves en attente
+    python scellement.py horodater-sceaux    # horodate un sceau ecrit sans preuve
 
 Un journal vivant grandit : c'est normal et signalé comme tel (« croissance normale : +N octets »),
 pas comme une falsification. La vérification recalcule l'empreinte des octets scellés ; si elle
@@ -1386,6 +1389,36 @@ donc un poste éteint à 3 h 10 rattrape au premier login, sans empiler une copi
 ouverture de session. Une copie conservée avec son `sceau.json` peut être
 contrôlée plus tard (`verifier-copie`). Limite assumée : la copie cloud reste accessible au même
 compte Windows ; une destination hors de ce compte (VPS, autre utilisateur) fermerait le point.
+
+### Preuve externe : OpenTimestamps (Bitcoin)
+
+Le scellement local suppose que `monitor.db` est intact. `horodatage.py` supprime cette
+hypothèse : chaque `sceller` écrit d'abord un **sceau immuable** dans `sceaux/`
+(`journaux-AAAAMMJJ-HHMMSS.json` : empreintes, tailles, HMAC — jamais réécrit), puis envoie son
+empreinte sha256 aux calendriers publics OpenTimestamps, qui l'agrègent dans un bloc Bitcoin.
+La preuve (`<sceau>.json.ots`, ~1 ko) se revérifie des années plus tard avec le sceau d'origine,
+sans faire confiance ni au disque, ni à la base, ni à l'horloge de la machine.
+
+    python horodatage.py horodater <fichier...>     # cree <fichier>.ots
+    python horodatage.py etat <fichier...>          # absente / en_attente / confirmee
+    python horodatage.py mettre-a-jour <fichier...> # reclame l'ancrage Bitcoin
+    python horodatage.py verifier <fichier...>      # 0 prouvee, 2 en attente, 1 anomalie
+    python horodatage.py copie <livrable...>        # instantane immuable + preuve
+    python horodatage.py auto-test                  # sonde bout en bout (reseau)
+
+`en_attente` est l'état normal pendant quelques heures : les calendriers promettent la preuve,
+Bitcoin la confirme au bloc suivant leur agrégation. `verifier` compare d'abord le fichier à
+l'empreinte de la preuve (« le fichier ne correspond plus à la preuve horodatée » = retouche),
+puis contrôle le chemin de Merkle contre l'en-tête du bloc — l'en-tête est lu chez un explorateur
+public (Esplora / blockstream.info), ce qui évite d'installer un nœud Bitcoin ; le client `ots`
+officiel, lui, exige `bitcoind`.
+
+Boucle quotidienne : la tâche `WifiBot-copie-journaux` (3 h 10, cf. `5_copie_journaux.bat`)
+scelle, horodate, recopie `sceaux/` vers `%USERPROFILE%\OneDrive\WifiBot\sceaux`, puis lance
+`maj-sceaux` — la preuve de la veille passe donc de `en_attente` à `confirmee` d'elle-même.
+Rien ne part sur le réseau si les calendriers sont injoignables : le scellement local reste
+écrit, `horodater-sceaux` rattrape au prochain passage. Dépendance : `opentimestamps-client`
+(dans `requirements.txt`) ; son absence dégrade proprement en scellement local seul.
 
 ## Rôles : deux identités, pas plus (#14)
 
